@@ -265,10 +265,30 @@ class PostgresCache(BaseCache):
             entry.created_at = created.timestamp()
         return entry
 
-    async def set(self, key: str, entry: CacheEntry, namespace: Optional[str] = None) -> None:
-        """
-        Inserts or updates an exact-match entry with conflict safety and bounded LRU capacity.
-        """
+    def _prepare_set_payload(
+        self,
+        key: str,
+        entry: CacheEntry,
+        namespace: Optional[str] = None,
+    ) -> tuple[
+        str,
+        str,
+        str,
+        str,
+        str,
+        int,
+        int,
+        int,
+        float,
+        int,
+        str,
+        datetime,
+        datetime,
+        Optional[datetime],
+        str,
+        Optional[str],
+    ]:
+        """Validates cache entry scope and builds bound parameters for PostgreSQL upsert."""
         ns = (namespace or self.default_namespace).strip()
         vis = normalize_cache_visibility(getattr(entry, "visibility", CACHE_VISIBILITY_UNKNOWN))
         owner = normalize_principal_id(getattr(entry, "owner_principal_id", None))
@@ -292,6 +312,32 @@ class PostgresCache(BaseCache):
         tot_toks = getattr(entry.usage, "total_tokens", 0) or 0
         provider_name = (entry.provider or "groq").strip()
 
+        return (
+            ns,
+            key,
+            entry.response,
+            entry.model,
+            provider_name,
+            prompt_toks,
+            comp_toks,
+            tot_toks,
+            entry.latency_ms,
+            entry.hit_count,
+            meta_json,
+            created_dt,
+            now,
+            expires_at,
+            vis,
+            owner,
+        )
+
+    async def _write_prepared_on_connection(
+        self,
+        conn: asyncpg.Connection,
+        payload: tuple[Any, ...],
+    ) -> None:
+        """Executes namespace-locked upsert, expiry cleanup, and LRU eviction on an open transaction."""
+        ns = payload[0]
         upsert_query = """
             INSERT INTO cache_entries (
                 cache_namespace, fingerprint, response, model, provider,
@@ -320,53 +366,55 @@ class PostgresCache(BaseCache):
         """
 
         lock_id = _namespace_to_lock_id(ns)
+        await conn.execute("SELECT pg_advisory_xact_lock($1)", lock_id)
+        await conn.execute(upsert_query, *payload)
+
+        # Evict expired entries in this namespace
+        await conn.execute(
+            "DELETE FROM cache_entries WHERE cache_namespace = $1 AND expires_at IS NOT NULL AND expires_at <= NOW()",
+            ns,
+        )
+
+        # Bounded capacity check and LRU eviction for this namespace
+        count = await conn.fetchval(
+            "SELECT COUNT(*) FROM cache_entries WHERE cache_namespace = $1",
+            ns,
+        )
+        if count and count > self.max_entries:
+            excess = count - self.max_entries
+            evict_query = """
+                DELETE FROM cache_entries
+                WHERE id IN (
+                    SELECT id FROM cache_entries
+                    WHERE cache_namespace = $1
+                    ORDER BY last_accessed ASC
+                    LIMIT $2
+                )
+            """
+            await conn.execute(evict_query, ns, excess)
+
+    async def set_on_connection(
+        self,
+        conn: asyncpg.Connection,
+        key: str,
+        entry: CacheEntry,
+        namespace: Optional[str] = None,
+    ) -> None:
+        """
+        Persists an exact-match entry using an existing transactional connection.
+        Enables atomic composition with distributed SingleFlight lease verification/completion.
+        """
+        payload = self._prepare_set_payload(key, entry, namespace=namespace)
+        await self._write_prepared_on_connection(conn, payload)
+
+    async def set(self, key: str, entry: CacheEntry, namespace: Optional[str] = None) -> None:
+        """
+        Inserts or updates an exact-match entry with conflict safety and bounded LRU capacity.
+        """
+        payload = self._prepare_set_payload(key, entry, namespace=namespace)
         async with self.pool.acquire() as conn:
             async with conn.transaction():
-                await conn.execute("SELECT pg_advisory_xact_lock($1)", lock_id)
-
-                await conn.execute(
-                    upsert_query,
-                    ns,
-                    key,
-                    entry.response,
-                    entry.model,
-                    provider_name,
-                    prompt_toks,
-                    comp_toks,
-                    tot_toks,
-                    entry.latency_ms,
-                    entry.hit_count,
-                    meta_json,
-                    created_dt,
-                    now,
-                    expires_at,
-                    vis,
-                    owner,
-                )
-
-                # 2. Evict expired entries in this namespace
-                await conn.execute(
-                    "DELETE FROM cache_entries WHERE cache_namespace = $1 AND expires_at IS NOT NULL AND expires_at <= NOW()",
-                    ns,
-                )
-
-                # 3. Bounded capacity check and LRU eviction for this namespace
-                count = await conn.fetchval(
-                    "SELECT COUNT(*) FROM cache_entries WHERE cache_namespace = $1",
-                    ns,
-                )
-                if count and count > self.max_entries:
-                    excess = count - self.max_entries
-                    evict_query = """
-                        DELETE FROM cache_entries
-                        WHERE id IN (
-                            SELECT id FROM cache_entries
-                            WHERE cache_namespace = $1
-                            ORDER BY last_accessed ASC
-                            LIMIT $2
-                        )
-                    """
-                    await conn.execute(evict_query, ns, excess)
+                await self._write_prepared_on_connection(conn, payload)
 
     async def record_miss(self) -> None:
         """Record an independent request that required upstream generation."""

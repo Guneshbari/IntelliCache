@@ -4,7 +4,8 @@ Stage 3.9 Verification Tests — Distributed SingleFlight Coordination & Cross-W
 Validates:
 - Offline unit contracts: configuration defaults/validators, coordination key determinism & privacy,
   migration DDL structure, and metrics snapshot contracts.
-- All 18 live PostgreSQL multi-worker acceptance scenarios (SF-01 through SF-18) across
+- All 18 live PostgreSQL multi-worker acceptance scenarios (SF-01 through SF-18) plus Stage 3.9.1
+  atomic exact-cache persistence & fencing closure scenarios (DSF-19 through DSF-24) across
   independent IntelliCacheCore workers with separate SingleFlightCoordinator and asyncpg pools.
 - HTTP observability endpoints (/cache/stats, /metrics/me, /admin/metrics) distinguishing local vs
   distributed coalescing counters and latencies.
@@ -1082,6 +1083,300 @@ class TestStage39DistributedSingleFlightPostgres(unittest.IsolatedAsyncioTestCas
                 app.dependency_overrides.clear()
                 set_distributed_singleflight(None)
                 set_query_cache(None)
+
+    async def test_dsf19_dsf20_dsf21_stale_leader_paused_before_persistence_cannot_overwrite_new_leader(self) -> None:
+        """
+        Stage 3.9.1 (DSF-19, DSF-20, DSF-21):
+        Reproduces the stale-leader race deterministically across two independent workers:
+        1. Worker 1 acquires lease (fencing=1), generates Response A, stops renewal with
+           lease_lost_event still unset, and pauses immediately before exact persistence.
+        2. Lease expires; Worker 2 reclaims leadership (fencing=2), generates Response B,
+           atomically persists Response B, and completes its lease.
+        3. Worker 1 resumes persistence -> PostgreSQL fencing rejects completion (DSF-21)
+           and refuses stale cache write (DSF-19) so Response B remains intact (DSF-20).
+        """
+        collector = RuntimeMetricsCollector()
+        short_cfg = DistributedSingleFlightConfig(
+            lease_seconds=0.35,
+            renewal_interval_seconds=0.12,
+            follower_wait_timeout_seconds=5.0,
+            poll_interval_seconds=0.02,
+            poll_max_interval_seconds=0.05,
+        )
+        core1, _c1, dsf1, _, _ = self._make_worker(self.pool_w1, collector=collector, config=short_cfg)
+        core2, _c2, _dsf2, _, _ = self._make_worker(self.pool_w2, collector=collector, config=short_cfg)
+
+        prov_a = _ControlledProvider("STALE_A")
+        prov_b = _ControlledProvider("FRESH_B")
+        req = GenerationRequest(
+            model="llama-3.3-70b-versatile",
+            messages=[ChatMessage(role="user", content="Explain atomic fencing tokens")],
+            temperature=0.0,
+            max_tokens=64,
+            namespace="ns_dsf20",
+            visibility="tenant_shared",
+        )
+
+        orig_persist_w1 = dsf1.persist_exact_and_complete
+        w1_paused_before_persist = asyncio.Event()
+        w1_resume_persist = asyncio.Event()
+        persist_results: list[bool] = []
+
+        async def _paused_w1_persist(lease, *, cache, exact_storage_key, entry, namespace):
+            w1_paused_before_persist.set()
+            await w1_resume_persist.wait()
+            committed = await orig_persist_w1(
+                lease,
+                cache=cache,
+                exact_storage_key=exact_storage_key,
+                entry=entry,
+                namespace=namespace,
+            )
+            persist_results.append(committed)
+            return committed
+
+        with patch.object(dsf1, "persist_exact_and_complete", side_effect=_paused_w1_persist):
+            t_w1 = asyncio.create_task(core1.execute_query(req, prov_a))
+            await asyncio.wait_for(w1_paused_before_persist.wait(), timeout=3.0)
+
+            # Renewal task was stopped right before _persist_exact_and_index_semantic; wait past 0.35s lease.
+            await asyncio.sleep(0.45)
+
+            # Worker 2 reclaims leadership with fencing=2 and atomically persists Response B.
+            res_b = await core2.execute_query(req, prov_b)
+            self.assertFalse(res_b.cached)
+            self.assertIn("FRESH_B-1", res_b.text)
+            self.assertEqual(len(prov_b.calls), 1)
+
+            async with self.pool_w2.acquire() as conn:
+                lease_row = await conn.fetchrow(
+                    "SELECT status, fencing_token, outcome_type FROM distributed_singleflight_leases WHERE cache_namespace = 'ns_dsf20'"
+                )
+                self.assertIsNotNone(lease_row)
+                self.assertEqual(lease_row["status"], "completed")
+                self.assertEqual(lease_row["fencing_token"], 2)
+                self.assertEqual(lease_row["outcome_type"], "exact")
+
+            # Resume stale Worker 1 -> atomic persistence MUST reject completion & stale write.
+            w1_resume_persist.set()
+            res_a = await asyncio.wait_for(t_w1, timeout=3.0)
+            self.assertIn("STALE_A-1", res_a.text)
+
+        self.assertEqual(persist_results, [False])
+
+        # Verify DSF-20: Response B remains authoritative in cache_entries and subsequent reads return Response B.
+        async with self.pool_w2.acquire() as conn:
+            cached_resp = await conn.fetchval(
+                "SELECT response FROM cache_entries WHERE cache_namespace = 'ns_dsf20'"
+            )
+            self.assertIn("FRESH_B-1", cached_resp)
+            self.assertNotIn("STALE_A-1", cached_resp)
+
+        res_hit = await core2.execute_query(req, prov_b)
+        self.assertTrue(res_hit.cached)
+        self.assertEqual(res_hit.cache_type, "exact")
+        self.assertIn("FRESH_B-1", res_hit.text)
+        self.assertEqual(len(prov_b.calls), 1)
+
+        snap = collector.get_namespace_snapshot("ns_dsf20")
+        self.assertGreaterEqual(snap.distributed_singleflight.lease_expirations, 1)
+        self.assertGreaterEqual(snap.distributed_singleflight.fencing_rejections, 1)
+
+    async def test_dsf22_lease_expires_during_exact_persistence_prevents_stale_write(self) -> None:
+        """
+        Stage 3.9.1 (DSF-22):
+        If a leader's lease expires before persistence (even with no second worker reclaiming),
+        persist_exact_and_complete rejects the write atomically and writes nothing to cache_entries.
+        """
+        collector = RuntimeMetricsCollector()
+        short_cfg = DistributedSingleFlightConfig(
+            lease_seconds=0.25,
+            renewal_interval_seconds=0.20,
+            follower_wait_timeout_seconds=2.0,
+            poll_interval_seconds=0.02,
+        )
+        core1, _c1, dsf1, _, _ = self._make_worker(self.pool_w1, collector=collector, config=short_cfg)
+        prov = _ControlledProvider("EXPIRED_BEFORE_PERSIST")
+        req = GenerationRequest(
+            model="llama-3.3-70b-versatile",
+            messages=[ChatMessage(role="user", content="Explain lease expiry fencing")],
+            temperature=0.0,
+            max_tokens=64,
+            namespace="ns_dsf22",
+            visibility="tenant_shared",
+        )
+
+        orig_persist = dsf1.persist_exact_and_complete
+        persist_outcomes: list[bool] = []
+
+        async def _expire_then_persist(lease, *, cache, exact_storage_key, entry, namespace):
+            await asyncio.sleep(0.35)  # exceed 0.25s lease before atomic transaction executes
+            committed = await orig_persist(
+                lease,
+                cache=cache,
+                exact_storage_key=exact_storage_key,
+                entry=entry,
+                namespace=namespace,
+            )
+            persist_outcomes.append(committed)
+            return committed
+
+        with patch.object(dsf1, "persist_exact_and_complete", side_effect=_expire_then_persist):
+            res = await core1.execute_query(req, prov)
+            self.assertIn("EXPIRED_BEFORE_PERSIST-1", res.text)
+
+        self.assertEqual(persist_outcomes, [False])
+        async with self.pool_w1.acquire() as conn:
+            cache_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM cache_entries WHERE cache_namespace = 'ns_dsf22'"
+            )
+            self.assertEqual(cache_count, 0)
+
+        snap = collector.get_namespace_snapshot("ns_dsf22")
+        self.assertGreaterEqual(snap.distributed_singleflight.fencing_rejections, 1)
+
+    async def test_dsf23_postgres_transaction_failure_during_finalization_leaves_no_partial_state(self) -> None:
+        """
+        Stage 3.9.1 (DSF-23):
+        A PostgreSQL failure inside the atomic finalization transaction rolls back BOTH
+        the cache_entries write and lease completion so no partial state is published.
+        """
+        collector = RuntimeMetricsCollector()
+        core1, cache1, dsf1, _, _ = self._make_worker(self.pool_w1, collector=collector)
+        prov = _ControlledProvider("TX_FAIL_PROV")
+        req = GenerationRequest(
+            model="llama-3.3-70b-versatile",
+            messages=[ChatMessage(role="user", content="Explain PostgreSQL transaction atomicity")],
+            temperature=0.0,
+            max_tokens=64,
+            namespace="ns_dsf23",
+            visibility="tenant_shared",
+        )
+
+        # (a) Inject a PostgreSQL failure AFTER cache upsert SQL executes on the transaction connection
+        orig_set_on_conn = cache1.set_on_connection
+
+        async def _write_then_fail_tx(conn, key, entry, namespace=None):
+            await orig_set_on_conn(conn, key, entry, namespace=namespace)
+            raise asyncpg.SerializationError("simulated commit-time failure after cache insert")
+
+        with patch.object(cache1, "set_on_connection", side_effect=_write_then_fail_tx):
+            res = await core1.execute_query(req, prov)
+            self.assertIn("TX_FAIL_PROV-1", res.text)
+
+        async with self.pool_w1.acquire() as conn:
+            cache_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM cache_entries WHERE cache_namespace = 'ns_dsf23'"
+            )
+            self.assertEqual(cache_count, 0)
+            lease_row = await conn.fetchrow(
+                "SELECT status, outcome_type, failure_code FROM distributed_singleflight_leases WHERE cache_namespace = 'ns_dsf23'"
+            )
+            self.assertIsNotNone(lease_row)
+            self.assertEqual(lease_row["status"], "failed")
+            self.assertIsNone(lease_row["outcome_type"])
+            self.assertEqual(lease_row["failure_code"], "EXACT_CACHE_WRITE_FAILED")
+
+        snap = collector.get_namespace_snapshot("ns_dsf23")
+        self.assertGreaterEqual(snap.request_and_cache.cache_write_failures, 1)
+        self.assertGreaterEqual(snap.distributed_singleflight.coordination_errors, 1)
+
+        # (b) Store-level rollback check when lease UPDATE fails inside the transaction after cache insert
+        async with self.pool_w1.acquire() as conn:
+            await conn.execute("TRUNCATE TABLE cache_entries, distributed_singleflight_leases CASCADE")
+            await conn.execute(
+                """
+                CREATE OR REPLACE FUNCTION _test_dsf23_abort_lease_complete()
+                RETURNS trigger AS $$
+                BEGIN
+                    IF NEW.status = 'completed' THEN
+                        RAISE EXCEPTION 'simulated lease update failure';
+                    END IF;
+                    RETURN NEW;
+                END;
+                $$ LANGUAGE plpgsql;
+
+                CREATE TRIGGER trg_test_dsf23_abort_complete
+                BEFORE UPDATE ON distributed_singleflight_leases
+                FOR EACH ROW EXECUTE FUNCTION _test_dsf23_abort_lease_complete();
+                """
+            )
+
+        try:
+            lease_b, _ = await dsf1.try_acquire_or_inspect(
+                coordination_key="9" * 64,
+                namespace="ns_dsf23_trg",
+                visibility="tenant_shared",
+            )
+            assert lease_b is not None
+            entry_b = CacheEntry(
+                response="MUST_ROLLBACK",
+                model="llama-3.3-70b-versatile",
+                usage=UsageMetrics(prompt_tokens=5, completion_tokens=5, total_tokens=10),
+                latency_ms=10.0,
+                visibility="tenant_shared",
+            )
+            with self.assertRaises(asyncpg.PostgresError):
+                await dsf1.persist_exact_and_complete(
+                    lease_b,
+                    cache=cache1,
+                    exact_storage_key="k_dsf23_trg",
+                    entry=entry_b,
+                    namespace="ns_dsf23_trg",
+                )
+
+            async with self.pool_w1.acquire() as conn:
+                self.assertEqual(
+                    await conn.fetchval("SELECT COUNT(*) FROM cache_entries WHERE cache_namespace = 'ns_dsf23_trg'"),
+                    0,
+                )
+                row_b = await conn.fetchrow(
+                    "SELECT status, outcome_type FROM distributed_singleflight_leases WHERE coordination_key = $1",
+                    "9" * 64,
+                )
+                self.assertIsNotNone(row_b)
+                self.assertEqual(row_b["status"], "pending")
+                self.assertIsNone(row_b["outcome_type"])
+        finally:
+            async with self.pool_w1.acquire() as conn:
+                await conn.execute(
+                    "DROP TRIGGER IF EXISTS trg_test_dsf23_abort_complete ON distributed_singleflight_leases"
+                )
+                await conn.execute("DROP FUNCTION IF EXISTS _test_dsf23_abort_lease_complete()")
+
+    async def test_dsf24_normal_concurrent_cold_requests_atomic_persistence(self) -> None:
+        """
+        Stage 3.9.1 (DSF-24):
+        Normal concurrent cold requests across two workers still invoke upstream once,
+        atomically persist exact cache + lease completion, and serve repeat hits from exact cache.
+        """
+        collector = RuntimeMetricsCollector()
+        core1, _c1, _d1, _, _ = self._make_worker(self.pool_w1, collector=collector)
+        core2, _c2, _d2, _, _ = self._make_worker(self.pool_w2, collector=collector)
+        prov = _ControlledProvider("DSF24_NORMAL", delay_seconds=0.1)
+        req = GenerationRequest(
+            model="llama-3.3-70b-versatile",
+            messages=[ChatMessage(role="user", content="Explain snapshot isolation")],
+            temperature=0.0,
+            max_tokens=64,
+            namespace="ns_dsf24",
+            visibility="tenant_shared",
+        )
+
+        r1, r2 = await asyncio.gather(core1.execute_query(req, prov), core2.execute_query(req, prov))
+        self.assertEqual(len(prov.calls), 1)
+        self.assertEqual(sum(1 for r in (r1, r2) if not r.cached), 1)
+        self.assertEqual(sum(1 for r in (r1, r2) if r.cached and r.cache_type == "exact"), 1)
+
+        r3 = await core1.execute_query(req, prov)
+        self.assertTrue(r3.cached and r3.cache_type == "exact")
+        self.assertEqual(len(prov.calls), 1)
+
+        snap = collector.get_namespace_snapshot("ns_dsf24")
+        self.assertEqual(snap.distributed_singleflight.leader_claims, 1)
+        self.assertEqual(snap.distributed_singleflight.coalesced_successes, 1)
+        self.assertEqual(snap.distributed_singleflight.fencing_rejections, 0)
+        self.assertEqual(snap.request_and_cache.cache_write_failures, 0)
 
 
 if __name__ == "__main__":

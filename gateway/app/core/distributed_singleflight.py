@@ -51,6 +51,29 @@ _COMPATIBILITY_METADATA_KEYS = (
     "task_kind",
 )
 
+_COMPLETE_LEASE_SQL = """
+    UPDATE distributed_singleflight_leases
+    SET status = 'completed',
+        outcome_type = $4,
+        failure_code = NULL,
+        lease_expires_at = NOW() + make_interval(secs => $5),
+        completed_at = NOW(),
+        updated_at = NOW()
+    WHERE coordination_key = $1
+      AND owner_token = $2
+      AND fencing_token = $3
+      AND status = 'pending'
+      AND lease_expires_at > NOW()
+    RETURNING fencing_token
+"""
+
+_LOCK_AND_CHECK_LEASE_SQL = """
+    SELECT owner_token, fencing_token, status, (lease_expires_at > NOW()) AS is_unexpired
+    FROM distributed_singleflight_leases
+    WHERE coordination_key = $1
+    FOR UPDATE
+"""
+
 _DEFAULT_QUERY_TIMEOUT_SECONDS = 2.0
 
 
@@ -443,6 +466,9 @@ class PostgresDistributedSingleFlight:
         task = asyncio.create_task(_renewal_loop())
         return task, lost_event
 
+    def _completion_retention_seconds(self) -> float:
+        return max(1.0, min(self.config.completion_retention_seconds, self.config.lease_seconds))
+
     async def complete_success(
         self,
         lease: DistributedLease,
@@ -456,26 +482,12 @@ class PostgresDistributedSingleFlight:
         """
         if outcome_type not in ("exact", "semantic"):
             raise ValueError(f"Unsupported completion outcome_type: '{outcome_type}'.")
-        retention = max(1.0, min(self.config.completion_retention_seconds, self.config.lease_seconds))
+        retention = self._completion_retention_seconds()
         db_start = time.perf_counter()
         try:
             async with self.pool.acquire() as conn:
                 row = await conn.fetchrow(
-                    """
-                    UPDATE distributed_singleflight_leases
-                    SET status = 'completed',
-                        outcome_type = $4,
-                        failure_code = NULL,
-                        lease_expires_at = NOW() + make_interval(secs => $5),
-                        completed_at = NOW(),
-                        updated_at = NOW()
-                    WHERE coordination_key = $1
-                      AND owner_token = $2
-                      AND fencing_token = $3
-                      AND status = 'pending'
-                      AND lease_expires_at > NOW()
-                    RETURNING fencing_token
-                    """,
+                    _COMPLETE_LEASE_SQL,
                     lease.coordination_key,
                     lease.owner_token,
                     lease.fencing_token,
@@ -486,6 +498,77 @@ class PostgresDistributedSingleFlight:
             if row is None:
                 self._collector().record_distributed_singleflight_fencing_rejection(lease.cache_namespace)
                 return False
+            self._maybe_schedule_cleanup(lease.cache_namespace)
+            return True
+        finally:
+            self._record_db_latency(lease.cache_namespace, db_start)
+
+    async def persist_exact_and_complete(
+        self,
+        lease: DistributedLease,
+        *,
+        cache: Any,
+        exact_storage_key: str,
+        entry: Any,
+        namespace: str,
+    ) -> bool:
+        """
+        Atomically validates active lease fencing (`FOR UPDATE`), persists the exact
+        cache entry, and transitions the coordination lease to `'completed'` with
+        `outcome_type='exact'` inside a single PostgreSQL transaction.
+
+        If the lease is stale, expired, reclaimed, or missing, returns `False`
+        without writing to `cache_entries` and records a fencing rejection.
+        """
+        if not hasattr(cache, "set_on_connection"):
+            raise TypeError(
+                "persist_exact_and_complete requires a cache backend implementing set_on_connection()."
+            )
+        retention = self._completion_retention_seconds()
+        db_start = time.perf_counter()
+        try:
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    lease_row = await conn.fetchrow(
+                        _LOCK_AND_CHECK_LEASE_SQL,
+                        lease.coordination_key,
+                        timeout=self.config.query_timeout_seconds,
+                    )
+                    lease_valid = bool(
+                        lease_row is not None
+                        and str(lease_row["owner_token"]) == lease.owner_token
+                        and int(lease_row["fencing_token"]) == lease.fencing_token
+                        and str(lease_row["status"]) == "pending"
+                        and bool(lease_row["is_unexpired"])
+                    )
+                    if not lease_valid:
+                        self._collector().record_distributed_singleflight_fencing_rejection(
+                            lease.cache_namespace
+                        )
+                        return False
+
+                    await cache.set_on_connection(
+                        conn,
+                        exact_storage_key,
+                        entry,
+                        namespace=namespace,
+                    )
+
+                    completed_row = await conn.fetchrow(
+                        _COMPLETE_LEASE_SQL,
+                        lease.coordination_key,
+                        lease.owner_token,
+                        lease.fencing_token,
+                        "exact",
+                        float(retention),
+                        timeout=self.config.query_timeout_seconds,
+                    )
+                    if completed_row is None:
+                        # Defensive rollback: never commit cache write without lease completion.
+                        raise RuntimeError(
+                            "Distributed SingleFlight lease completion failed unexpectedly inside atomic transaction."
+                        )
+
             self._maybe_schedule_cleanup(lease.cache_namespace)
             return True
         finally:

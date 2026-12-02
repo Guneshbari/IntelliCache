@@ -700,33 +700,80 @@ class IntelliCacheCore:
         shared_future: Optional[Any] = None,
         dist_lease: Optional[DistributedLease] = None,
         dist_lease_lost: bool = False,
-    ) -> None:
+    ) -> bool:
         """
-        Persists exact cache entry, commits distributed SingleFlight exact outcome AFTER durable write,
-        releases local SingleFlight early when durable, then runs semantic indexing.
+        Persists exact cache entry and commits distributed SingleFlight exact outcome.
+
+        When a PostgreSQL-backed cache (`set_on_connection`) and distributed lease are
+        active, lease verification (`FOR UPDATE`), exact cache upsert, and lease
+        completion (`outcome_type='exact'`) execute in a SINGLE atomic PostgreSQL
+        transaction so a stale leader can never overwrite newer cache entries.
+
+        Returns True if distributed lease finalization was handled (committed,
+        fencing-rejected, or marked failed); False otherwise.
         """
         write_start = time.perf_counter()
         cache_write_succeeded = False
+        dist_finalized = False
+        skip_semantic_indexing = False
+        cancelled = False
+        has_dist_lease = self.dist_single_flight is not None and dist_lease is not None
+        use_atomic_pg = bool(
+            has_dist_lease
+            and not dist_lease_lost
+            and exact_storage_key is not None
+            and hasattr(self.cache, "set_on_connection")
+        )
+
         try:
-            if exact_storage_key is not None and not dist_lease_lost:
-                await self.cache.set(exact_storage_key, entry, namespace=ns)
-                cache_write_succeeded = True
-            write_latency_ms = (time.perf_counter() - write_start) * 1000.0
-            collector.record_latency(ns, "exact_cache_write_latency_ms", write_latency_ms)
+            if has_dist_lease and dist_lease_lost:
+                dist_finalized = True
+                skip_semantic_indexing = True
+            elif use_atomic_pg:
+                assert self.dist_single_flight is not None and dist_lease is not None and exact_storage_key is not None
+                committed = await self.dist_single_flight.persist_exact_and_complete(
+                    dist_lease,
+                    cache=self.cache,
+                    exact_storage_key=exact_storage_key,
+                    entry=entry,
+                    namespace=ns,
+                )
+                write_latency_ms = (time.perf_counter() - write_start) * 1000.0
+                collector.record_latency(ns, "exact_cache_write_latency_ms", write_latency_ms)
+                dist_finalized = True
+                if committed:
+                    cache_write_succeeded = True
+                else:
+                    skip_semantic_indexing = True
+                    logger.warning(
+                        "Distributed SingleFlight fencing rejected exact cache write for ns='%s' (stale or expired lease).",
+                        ns,
+                    )
+            else:
+                if exact_storage_key is not None and not dist_lease_lost:
+                    await self.cache.set(exact_storage_key, entry, namespace=ns)
+                    cache_write_succeeded = True
+                write_latency_ms = (time.perf_counter() - write_start) * 1000.0
+                collector.record_latency(ns, "exact_cache_write_latency_ms", write_latency_ms)
         except asyncio.CancelledError:
+            cancelled = True
             raise
         except Exception as write_err:
             write_latency_ms = (time.perf_counter() - write_start) * 1000.0
             collector.record_latency(ns, "exact_cache_write_latency_ms", write_latency_ms)
             collector.record_cache_write_failure(ns)
+            if use_atomic_pg:
+                collector.record_distributed_singleflight_coordination_error(ns)
+                skip_semantic_indexing = True
             logger.warning(
                 "Exact cache write failed for namespace='%s': %s",
                 ns,
                 sanitize_error_message(str(write_err)),
             )
         finally:
-            if self.dist_single_flight is not None and dist_lease is not None:
-                if cache_write_succeeded and not dist_lease_lost:
+            if has_dist_lease and not dist_finalized and not cancelled and not dist_lease_lost:
+                dist_finalized = True
+                if cache_write_succeeded and not use_atomic_pg:
                     try:
                         await self.dist_single_flight.complete_success(dist_lease, outcome_type="exact")
                     except asyncio.CancelledError:
@@ -738,20 +785,25 @@ class IntelliCacheCore:
                             ns,
                             type(dsf_err).__name__,
                         )
-                elif not dist_lease_lost:
+                else:
                     await self._safe_dist_complete_failure(
                         dist_lease,
                         failure_code="EXACT_CACHE_WRITE_FAILED",
                         ns=ns,
                     )
-            if cache_write_succeeded and flight_key is not None and shared_future is not None:
-                await self.single_flight.release(flight_key, expected_future=shared_future)
+
+            if (cache_write_succeeded or cancelled) and flight_key is not None and shared_future is not None:
+                with contextlib.suppress(Exception):
+                    await self.single_flight.release(flight_key, expected_future=shared_future)
 
         try:
-            await self._run_semantic_indexing(request, result, ns)
+            if not skip_semantic_indexing:
+                await self._run_semantic_indexing(request, result, ns)
         finally:
-            if not cache_write_succeeded and flight_key is not None and shared_future is not None:
+            if not cache_write_succeeded and not cancelled and flight_key is not None and shared_future is not None:
                 await self.single_flight.release(flight_key, expected_future=shared_future)
+
+        return dist_finalized
 
     async def execute_query(
         self,
@@ -1215,9 +1267,8 @@ class IntelliCacheCore:
                 flight_key, entry, expected_future=shared_future, release=False
             )
 
-            # 7-8. Persist exact cache (releasing distributed + local SingleFlight) and run semantic indexing
-            dist_outcome_committed = True
-            await self._persist_exact_and_index_semantic(
+            # 7-8. Atomically persist exact cache + complete distributed SingleFlight lease, then run semantic indexing
+            dist_outcome_committed = await self._persist_exact_and_index_semantic(
                 request=request,
                 result=result,
                 entry=entry,
