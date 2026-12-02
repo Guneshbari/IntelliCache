@@ -173,7 +173,7 @@ class _NamespaceData:
         self.shadow_queue_depth = 0
         self.shadow_queue_dropped_total = 0
 
-        # Distributed SingleFlight Counters (Stage 3.9)
+        # Distributed SingleFlight Counters (Stage 3.9 / 3.9.2)
         self.dsf_leader_claims = 0
         self.dsf_follower_joins = 0
         self.dsf_coalesced_successes = 0
@@ -183,6 +183,13 @@ class _NamespaceData:
         self.dsf_follower_timeouts = 0
         self.dsf_fencing_rejections = 0
         self.dsf_coordination_errors = 0
+        self.dsf_coordination_connection_failures = 0
+        self.dsf_coordination_query_failures = 0
+        self.dsf_uncoordinated_fallbacks = 0
+        self.dsf_lease_renewal_failures = 0
+        self.dsf_cleanup_runs = 0
+        self.dsf_cleanup_rows_removed = 0
+        self.dsf_cleanup_failures = 0
         self.dsf_provider_calls_saved = 0
 
         # Bounded Latency Samples
@@ -207,6 +214,7 @@ class _NamespaceData:
             "compatibility_validation_latency_ms": deque(maxlen=max_samples),
             "distributed_singleflight_wait_latency_ms": deque(maxlen=max_samples),
             "distributed_singleflight_database_latency_ms": deque(maxlen=max_samples),
+            "distributed_singleflight_cleanup_latency_ms": deque(maxlen=max_samples),
         }
 
     def record_request(self, stream: bool = False, bypass: bool = False) -> None:
@@ -571,9 +579,35 @@ class _NamespaceData:
         with self.lock:
             self.dsf_fencing_rejections += 1
 
-    def record_dsf_coordination_error(self) -> None:
+    def record_dsf_coordination_error(self, category: str = "query") -> None:
         with self.lock:
             self.dsf_coordination_errors += 1
+            if category == "connection":
+                self.dsf_coordination_connection_failures += 1
+            else:
+                self.dsf_coordination_query_failures += 1
+
+    def record_dsf_uncoordinated_fallback(self) -> None:
+        with self.lock:
+            self.dsf_uncoordinated_fallbacks += 1
+
+    def record_dsf_lease_renewal_failure(self) -> None:
+        with self.lock:
+            self.dsf_lease_renewal_failures += 1
+
+    def record_dsf_cleanup_success(self, rows_removed: int = 0, latency_ms: Optional[float] = None) -> None:
+        with self.lock:
+            self.dsf_cleanup_runs += 1
+            self.dsf_cleanup_rows_removed += max(0, int(rows_removed))
+            if latency_ms is not None:
+                self.latency_samples["distributed_singleflight_cleanup_latency_ms"].append(
+                    max(0.0, float(latency_ms))
+                )
+
+    def record_dsf_cleanup_failure(self) -> None:
+        with self.lock:
+            self.dsf_cleanup_runs += 1
+            self.dsf_cleanup_failures += 1
 
     def record_shadow_outcome(
         self,
@@ -741,6 +775,13 @@ class _NamespaceData:
                 follower_timeouts=self.dsf_follower_timeouts,
                 fencing_rejections=self.dsf_fencing_rejections,
                 coordination_errors=self.dsf_coordination_errors,
+                coordination_connection_failures=self.dsf_coordination_connection_failures,
+                coordination_query_failures=self.dsf_coordination_query_failures,
+                uncoordinated_fallbacks=self.dsf_uncoordinated_fallbacks,
+                lease_renewal_failures=self.dsf_lease_renewal_failures,
+                cleanup_runs=self.dsf_cleanup_runs,
+                cleanup_rows_removed=self.dsf_cleanup_rows_removed,
+                cleanup_failures=self.dsf_cleanup_failures,
                 provider_calls_saved=self.dsf_provider_calls_saved,
             )
 
@@ -796,6 +837,7 @@ class _NamespaceData:
                 compatibility_validation_latency_ms=compute_latency_summary(list(self.latency_samples["compatibility_validation_latency_ms"])),
                 distributed_singleflight_wait_latency_ms=compute_latency_summary(list(self.latency_samples["distributed_singleflight_wait_latency_ms"])),
                 distributed_singleflight_database_latency_ms=compute_latency_summary(list(self.latency_samples["distributed_singleflight_database_latency_ms"])),
+                distributed_singleflight_cleanup_latency_ms=compute_latency_summary(list(self.latency_samples["distributed_singleflight_cleanup_latency_ms"])),
             )
 
             notes = {
@@ -990,11 +1032,42 @@ class RuntimeMetricsCollector:
         except Exception as e:
             logger.debug("Metrics dsf_fencing_rejection failed: %s", e)
 
-    def record_distributed_singleflight_coordination_error(self, namespace: str) -> None:
+    def record_distributed_singleflight_coordination_error(
+        self, namespace: str, category: str = "query"
+    ) -> None:
         try:
-            self.get_or_create_namespace(namespace).record_dsf_coordination_error()
+            self.get_or_create_namespace(namespace).record_dsf_coordination_error(category=category)
         except Exception as e:
             logger.debug("Metrics dsf_coordination_error failed: %s", e)
+
+    def record_distributed_singleflight_uncoordinated_fallback(self, namespace: str) -> None:
+        try:
+            self.get_or_create_namespace(namespace).record_dsf_uncoordinated_fallback()
+        except Exception as e:
+            logger.debug("Metrics dsf_uncoordinated_fallback failed: %s", e)
+
+    def record_distributed_singleflight_lease_renewal_failure(self, namespace: str) -> None:
+        try:
+            self.get_or_create_namespace(namespace).record_dsf_lease_renewal_failure()
+        except Exception as e:
+            logger.debug("Metrics dsf_lease_renewal_failure failed: %s", e)
+
+    def record_distributed_singleflight_cleanup_success(
+        self, namespace: str, rows_removed: int = 0, latency_ms: Optional[float] = None
+    ) -> None:
+        try:
+            self.get_or_create_namespace(namespace).record_dsf_cleanup_success(
+                rows_removed=rows_removed,
+                latency_ms=latency_ms,
+            )
+        except Exception as e:
+            logger.debug("Metrics dsf_cleanup_success failed: %s", e)
+
+    def record_distributed_singleflight_cleanup_failure(self, namespace: str) -> None:
+        try:
+            self.get_or_create_namespace(namespace).record_dsf_cleanup_failure()
+        except Exception as e:
+            logger.debug("Metrics dsf_cleanup_failure failed: %s", e)
 
     def record_semantic_eligibility_check(self, namespace: str, eligible: bool) -> None:
         try:
@@ -1426,6 +1499,7 @@ class RuntimeMetricsCollector:
             "compatibility_validation_latency_ms": [],
             "distributed_singleflight_wait_latency_ms": [],
             "distributed_singleflight_database_latency_ms": [],
+            "distributed_singleflight_cleanup_latency_ms": [],
         }
 
         for snap in ns_snapshots.values():
@@ -1544,6 +1618,13 @@ class RuntimeMetricsCollector:
             agg_dsf.follower_timeouts += dsf.follower_timeouts
             agg_dsf.fencing_rejections += dsf.fencing_rejections
             agg_dsf.coordination_errors += dsf.coordination_errors
+            agg_dsf.coordination_connection_failures += dsf.coordination_connection_failures
+            agg_dsf.coordination_query_failures += dsf.coordination_query_failures
+            agg_dsf.uncoordinated_fallbacks += dsf.uncoordinated_fallbacks
+            agg_dsf.lease_renewal_failures += dsf.lease_renewal_failures
+            agg_dsf.cleanup_runs += dsf.cleanup_runs
+            agg_dsf.cleanup_rows_removed += dsf.cleanup_rows_removed
+            agg_dsf.cleanup_failures += dsf.cleanup_failures
             agg_dsf.provider_calls_saved += dsf.provider_calls_saved
 
         # Merge raw samples from ns_data
@@ -1603,6 +1684,7 @@ class RuntimeMetricsCollector:
             compatibility_validation_latency_ms=compute_latency_summary(merged_samples["compatibility_validation_latency_ms"]),
             distributed_singleflight_wait_latency_ms=compute_latency_summary(merged_samples["distributed_singleflight_wait_latency_ms"]),
             distributed_singleflight_database_latency_ms=compute_latency_summary(merged_samples["distributed_singleflight_database_latency_ms"]),
+            distributed_singleflight_cleanup_latency_ms=compute_latency_summary(merged_samples["distributed_singleflight_cleanup_latency_ms"]),
         )
 
         aggregate_snapshot = NamespaceMetricsSnapshot(

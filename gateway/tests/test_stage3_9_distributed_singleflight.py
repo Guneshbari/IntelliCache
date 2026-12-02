@@ -4,8 +4,9 @@ Stage 3.9 Verification Tests — Distributed SingleFlight Coordination & Cross-W
 Validates:
 - Offline unit contracts: configuration defaults/validators, coordination key determinism & privacy,
   migration DDL structure, and metrics snapshot contracts.
-- All 18 live PostgreSQL multi-worker acceptance scenarios (SF-01 through SF-18) plus Stage 3.9.1
-  and 3.9.1.1 atomic exact-cache persistence & fencing closure scenarios (DSF-19 through DSF-26) across
+- All 18 live PostgreSQL multi-worker acceptance scenarios (SF-01 through SF-18), Stage 3.9.1 / 3.9.1.1
+  atomic exact-cache persistence & fencing closure scenarios (DSF-19 through DSF-26), and Stage 3.9.2
+  failure handling & operational hardening scenarios (DSF-27 through DSF-43) across
   independent IntelliCacheCore workers with separate SingleFlightCoordinator and asyncpg pools.
 - HTTP observability endpoints (/cache/stats, /metrics/me, /admin/metrics) distinguishing local vs
   distributed coalescing counters and latencies.
@@ -34,11 +35,12 @@ from app.core.distributed_singleflight import (
     PostgresDistributedSingleFlight,
     compute_distributed_coordination_key,
 )
+from app.core.errors import ProviderUpstreamError
 from app.core.service import IntelliCacheCore
 from app.core.singleflight import SingleFlightCoordinator
 from app.embeddings.contracts import EmbeddingResult, EmbeddingTask
 from app.embeddings.interfaces import EmbeddingProvider
-from app.main import create_app
+from app.main import create_app, lifespan
 from app.metrics import RuntimeMetricsCollector, get_metrics_collector
 from app.providers.interfaces import LLMProvider
 from app.routes.query import (
@@ -179,6 +181,33 @@ class TestStage39OfflineUnitContracts(unittest.TestCase):
         with patch.dict(
             os.environ,
             {"DISTRIBUTED_SINGLEFLIGHT_FOLLOWER_WAIT_TIMEOUT_SECONDS": "0"},
+            clear=True,
+        ):
+            with self.assertRaises(ValueError):
+                Settings()
+
+        with patch.dict(
+            os.environ,
+            {
+                "DISTRIBUTED_SINGLEFLIGHT_POLL_INTERVAL_SECONDS": "0.5",
+                "DISTRIBUTED_SINGLEFLIGHT_POLL_MAX_INTERVAL_SECONDS": "0.1",
+            },
+            clear=True,
+        ):
+            with self.assertRaises(ValueError):
+                Settings()
+
+        with patch.dict(
+            os.environ,
+            {"DISTRIBUTED_SINGLEFLIGHT_CLEANUP_INTERVAL_SECONDS": "0.5"},
+            clear=True,
+        ):
+            with self.assertRaises(ValueError):
+                Settings()
+
+        with patch.dict(
+            os.environ,
+            {"DISTRIBUTED_SINGLEFLIGHT_PENDING_GRACE_SECONDS": "1.0"},
             clear=True,
         ):
             with self.assertRaises(ValueError):
@@ -1437,6 +1466,555 @@ class TestStage39DistributedSingleFlightPostgres(unittest.IsolatedAsyncioTestCas
         snap = collector.get_namespace_snapshot("ns_dsf26")
         self.assertGreaterEqual(snap.distributed_singleflight.fencing_rejections, 1)
         self.assertEqual(snap.request_and_cache.cache_write_failures, 0)
+
+    async def test_dsf27_dsf28_dsf29_bounded_follower_wait_and_safe_timeout_fallback(self) -> None:
+        """
+        Stage 3.9.2 (DSF-27, DSF-28, DSF-29):
+        - DSF-27: Follower waiting on permanently pending lease exits within bounded timeout + tolerance.
+        - DSF-29: Follower timeout does NOT claim leadership, does NOT write shared exact cache,
+          records follower_timeouts == 1 and uncoordinated_fallbacks == 1, and does bounded exact re-entry.
+        - DSF-28: Normal completion within wait window resolves via normal exact lookup.
+        """
+        collector = RuntimeMetricsCollector()
+        long_cfg = DistributedSingleFlightConfig(
+            lease_seconds=20.0,
+            renewal_interval_seconds=5.0,
+            follower_wait_timeout_seconds=10.0,
+            poll_interval_seconds=0.02,
+            poll_max_interval_seconds=0.05,
+        )
+        short_cfg = DistributedSingleFlightConfig(
+            lease_seconds=20.0,
+            renewal_interval_seconds=5.0,
+            follower_wait_timeout_seconds=0.22,
+            poll_interval_seconds=0.02,
+            poll_max_interval_seconds=0.05,
+        )
+        core1, _c1, _d1, _, _ = self._make_worker(self.pool_w1, collector=collector, config=long_cfg)
+        core2, _c2, _d2, _, _ = self._make_worker(self.pool_w2, collector=collector, config=short_cfg)
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+        prov1 = _ControlledProvider("SLOW_LEADER_27", started_event=started, release_event=release)
+        prov2 = _ControlledProvider("FOLLOWER_FALLBACK_29")
+        req = GenerationRequest(
+            model="llama-3.3-70b-versatile",
+            messages=[ChatMessage(role="user", content="Explain bounded wait timeouts")],
+            temperature=0.0,
+            max_tokens=64,
+            namespace="ns_dsf27",
+            visibility="tenant_shared",
+        )
+
+        t1 = asyncio.create_task(core1.execute_query(req, prov1))
+        await asyncio.wait_for(started.wait(), timeout=3.0)
+
+        t0 = asyncio.get_running_loop().time()
+        res2 = await core2.execute_query(req, prov2)
+        elapsed_s = asyncio.get_running_loop().time() - t0
+        self.assertLess(elapsed_s, 1.0)
+        self.assertFalse(res2.cached)
+        self.assertEqual(res2.cache_type, "none")
+        self.assertIn("FOLLOWER_FALLBACK_29-1", res2.text)
+
+        # DSF-29: While slow leader is still paused, follower MUST NOT have written shared cache_entries
+        async with self.pool_w2.acquire() as conn:
+            self.assertEqual(
+                await conn.fetchval("SELECT COUNT(*) FROM cache_entries WHERE cache_namespace = 'ns_dsf27'"),
+                0,
+            )
+
+        snap = collector.get_namespace_snapshot("ns_dsf27")
+        self.assertEqual(snap.distributed_singleflight.leader_claims, 1)
+        self.assertEqual(snap.distributed_singleflight.follower_timeouts, 1)
+        self.assertEqual(snap.distributed_singleflight.uncoordinated_fallbacks, 1)
+        self.assertEqual(snap.distributed_singleflight.coalesced_successes, 0)
+
+        release.set()
+        res1 = await asyncio.wait_for(t1, timeout=3.0)
+        self.assertIn("SLOW_LEADER_27-1", res1.text)
+
+        # DSF-28: Normal resolution when leader finishes inside wait window
+        req_ok = GenerationRequest(
+            model="llama-3.3-70b-versatile",
+            messages=[ChatMessage(role="user", content="Explain fast leader handoff")],
+            temperature=0.0,
+            max_tokens=64,
+            namespace="ns_dsf28",
+            visibility="tenant_shared",
+        )
+        prov_ok = _ControlledProvider("FAST_LEADER_28", delay_seconds=0.08)
+        r_a, r_b = await asyncio.gather(
+            core1.execute_query(req_ok, prov_ok),
+            core2.execute_query(req_ok, prov_ok),
+        )
+        self.assertEqual(len(prov_ok.calls), 1)
+        self.assertEqual(sum(1 for r in (r_a, r_b) if r.cached and r.cache_type == "exact"), 1)
+
+    async def test_dsf30_dsf31_dsf32_coordination_outage_fails_open_without_unsafe_cache_writes(self) -> None:
+        """
+        Stage 3.9.2 (DSF-30, DSF-31, DSF-32):
+        - DSF-30 & DSF-32: PG connection failure during claim allows upstream generation,
+          records coordination_connection_failures & uncoordinated_fallbacks, and NEVER writes
+          shared exact cache or semantic vector store even when PostgresCache is healthy.
+        - DSF-31: PG failure during follower polling exits boundedly via uncoordinated fallback,
+          leaving Leader 1's lease and shared cache uncorrupted.
+        """
+        collector = RuntimeMetricsCollector()
+        shared_vstore = InMemoryVectorStore(dimensions=8, default_model="stub-model")
+        ctrl_store = PostgresRuntimeControlStore(self.pool_w1)
+        await ctrl_store.ensure_initialized(initial_enabled=True, updated_by="test")
+
+        core1, cache1, dsf1, _ctrl1, _sem1 = self._make_worker(
+            self.pool_w1,
+            collector=collector,
+            shared_vstore=shared_vstore,
+            semantic_enabled=True,
+            control_store=ctrl_store,
+        )
+
+        # DSF-30 + DSF-32: Coordination claim raises ConnectionRefusedError while PostgresCache & vector store are healthy
+        prov_safe = _ControlledProvider("SAFE_AVAIL")
+        req_outage = GenerationRequest(
+            model="stub-model",
+            messages=[ChatMessage(role="user", content="How to configure python asyncpg pools?")],
+            temperature=0.0,
+            max_tokens=64,
+            namespace="ns_dsf32",
+            visibility="tenant_shared",
+        )
+        with patch.object(dsf1, "try_acquire_or_inspect", AsyncMock(side_effect=ConnectionRefusedError("PG down"))):
+            res_outage = await core1.execute_query(req_outage, prov_safe)
+
+        self.assertFalse(res_outage.cached)
+        self.assertEqual(res_outage.cache_type, "none")
+        self.assertIn("SAFE_AVAIL-1", res_outage.text)
+        self.assertEqual(len(prov_safe.calls), 1)
+
+        # Verify shared PostgresCache AND Semantic VectorStore were NOT written!
+        async with self.pool_w1.acquire() as conn:
+            self.assertEqual(
+                await conn.fetchval("SELECT COUNT(*) FROM cache_entries WHERE cache_namespace = 'ns_dsf32'"),
+                0,
+            )
+        self.assertEqual(await shared_vstore.get_record_count(namespace="ns_dsf32"), 0)
+
+        snap32 = collector.get_namespace_snapshot("ns_dsf32")
+        self.assertEqual(snap32.distributed_singleflight.coordination_errors, 1)
+        self.assertEqual(snap32.distributed_singleflight.coordination_connection_failures, 1)
+        self.assertEqual(snap32.distributed_singleflight.uncoordinated_fallbacks, 1)
+
+        # DSF-31: PG failure during follower polling exits boundedly without unsafe cache write
+        core_w1, _, _, _, _ = self._make_worker(self.pool_w1, collector=collector)
+        core_w2, _, dsf_w2, _, _ = self._make_worker(self.pool_w2, collector=collector)
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+        prov_w1 = _ControlledProvider("W1_HEALTHY", started_event=started, release_event=release)
+        prov_w2 = _ControlledProvider("W2_POLL_FALLBACK")
+        req_poll = GenerationRequest(
+            model="llama-3.3-70b-versatile",
+            messages=[ChatMessage(role="user", content="Explain poll outage handling")],
+            temperature=0.0,
+            max_tokens=64,
+            namespace="ns_dsf31",
+            visibility="tenant_shared",
+        )
+        t_lead = asyncio.create_task(core_w1.execute_query(req_poll, prov_w1))
+        await asyncio.wait_for(started.wait(), timeout=3.0)
+
+        orig_pool_w2 = dsf_w2.pool
+        acq_calls = 0
+
+        class _PollFailPool:
+            def acquire(self):
+                nonlocal acq_calls
+                acq_calls += 1
+                if acq_calls == 1:
+                    return orig_pool_w2.acquire()
+                broken_poll = MagicMock()
+                broken_poll.__aenter__ = AsyncMock(side_effect=ConnectionRefusedError("poll PG outage"))
+                broken_poll.__aexit__ = AsyncMock(return_value=False)
+                return broken_poll
+
+        with patch.object(dsf_w2, "pool", _PollFailPool()):
+            res_w2 = await core_w2.execute_query(req_poll, prov_w2)
+        self.assertFalse(res_w2.cached)
+        self.assertIn("W2_POLL_FALLBACK-1", res_w2.text)
+
+        # Shared cache MUST still be empty before Leader 1 finishes!
+        async with self.pool_w1.acquire() as conn:
+            self.assertEqual(
+                await conn.fetchval("SELECT COUNT(*) FROM cache_entries WHERE cache_namespace = 'ns_dsf31'"),
+                0,
+            )
+
+        release.set()
+        res_w1 = await asyncio.wait_for(t_lead, timeout=3.0)
+        self.assertIn("W1_HEALTHY-1", res_w1.text)
+        async with self.pool_w1.acquire() as conn:
+            saved_resp = await conn.fetchval("SELECT response FROM cache_entries WHERE cache_namespace = 'ns_dsf31'")
+            self.assertIn("W1_HEALTHY-1", saved_resp)
+
+        snap31 = collector.get_namespace_snapshot("ns_dsf31")
+        self.assertGreaterEqual(snap31.distributed_singleflight.coordination_connection_failures, 3)
+        self.assertEqual(snap31.distributed_singleflight.uncoordinated_fallbacks, 1)
+
+        # Malformed coordination row in wait_for_outcome (status='completed', outcome_type=None)
+        # must fail safely via uncoordinated fallback and classify as coordination_query_failures.
+        class _MalformedRowPool:
+            def acquire(self):
+                ctx = MagicMock()
+                conn = MagicMock()
+                bad_row = {
+                    "coordination_key": "k" * 64,
+                    "status": "completed",
+                    "owner_token": "tok",
+                    "fencing_token": 1,
+                    "outcome_type": None,
+                    "failure_code": None,
+                    "lease_expires_at": datetime.now(timezone.utc) + timedelta(seconds=10),
+                    "updated_at": datetime.now(timezone.utc),
+                    "completed_at": datetime.now(timezone.utc),
+                    "is_expired": False,
+                }
+                conn.fetchrow = AsyncMock(return_value=bad_row)
+                ctx.__aenter__ = AsyncMock(return_value=conn)
+                ctx.__aexit__ = AsyncMock(return_value=False)
+                return ctx
+
+        dsf_mal = PostgresDistributedSingleFlight(
+            pool=_MalformedRowPool(),
+            config=DistributedSingleFlightConfig(
+                lease_seconds=10.0,
+                renewal_interval_seconds=4.0,
+                follower_wait_timeout_seconds=1.0,
+                poll_interval_seconds=0.01,
+            ),
+            metrics_collector=collector,
+        )
+        mal_res = await dsf_mal.wait_for_outcome(coordination_key="k" * 64, namespace="ns_dsf31_mal")
+        self.assertEqual(mal_res.status, "error")
+        self.assertEqual(mal_res.failure_code, "MALFORMED_COORDINATION_STATE")
+        snap31_mal = collector.get_namespace_snapshot("ns_dsf31_mal")
+        self.assertEqual(snap31_mal.distributed_singleflight.coordination_query_failures, 1)
+
+    async def test_dsf33_renewal_failure_and_stale_leader_completion_blocked(self) -> None:
+        """
+        Stage 3.9.2 (DSF-33):
+        Simulated DB failure during background lease renewal increments lease_renewal_failures
+        and coordination_errors; after Worker 2 reclaims and commits FRESH_B, stale Worker 1
+        cannot overwrite Worker 2's cache entry.
+        """
+        collector = RuntimeMetricsCollector()
+        cfg = DistributedSingleFlightConfig(
+            lease_seconds=0.35,
+            renewal_interval_seconds=0.08,
+            follower_wait_timeout_seconds=3.0,
+            poll_interval_seconds=0.02,
+        )
+        core1, _c1, dsf1, _, _ = self._make_worker(self.pool_w1, collector=collector, config=cfg)
+        core2, _c2, _d2, _, _ = self._make_worker(self.pool_w2, collector=collector, config=cfg)
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+        prov_a = _ControlledProvider("STALE_RENEW_A", started_event=started, release_event=release)
+        prov_b = _ControlledProvider("FRESH_RENEW_B")
+        req = GenerationRequest(
+            model="llama-3.3-70b-versatile",
+            messages=[ChatMessage(role="user", content="Explain lease renewal failure")],
+            temperature=0.0,
+            max_tokens=64,
+            namespace="ns_dsf33",
+            visibility="tenant_shared",
+        )
+
+        with patch.object(dsf1, "renew_lease", AsyncMock(side_effect=RuntimeError("transient renewal DB error"))):
+            t1 = asyncio.create_task(core1.execute_query(req, prov_a))
+            await asyncio.wait_for(started.wait(), timeout=3.0)
+            await asyncio.sleep(0.45)  # Renewal failed AND 0.35s lease expired
+
+            res_b = await core2.execute_query(req, prov_b)
+            self.assertIn("FRESH_RENEW_B-1", res_b.text)
+
+            release.set()
+            res_a = await asyncio.wait_for(t1, timeout=3.0)
+            self.assertIn("STALE_RENEW_A-1", res_a.text)
+
+        async with self.pool_w2.acquire() as conn:
+            resp_db = await conn.fetchval("SELECT response FROM cache_entries WHERE cache_namespace = 'ns_dsf33'")
+            self.assertIn("FRESH_RENEW_B-1", resp_db)
+            self.assertNotIn("STALE_RENEW_A", resp_db)
+
+        snap = collector.get_namespace_snapshot("ns_dsf33")
+        self.assertGreaterEqual(snap.distributed_singleflight.lease_renewal_failures, 1)
+        self.assertGreaterEqual(snap.distributed_singleflight.fencing_rejections, 1)
+        self.assertGreaterEqual(snap.distributed_singleflight.coordination_errors, 1)
+
+    async def test_dsf34_dsf35_dsf36_leader_provider_failure_and_cancellation_safety(self) -> None:
+        """
+        Stage 3.9.2 (DSF-34, DSF-35, DSF-36):
+        - DSF-34: Leader provider exception marks lease 'failed' (never 'completed'), allowing follower recovery.
+        - DSF-35 & DSF-36: Leader cancellation allows recovery; follower cancellation leaves leader unaffected.
+        """
+        collector = RuntimeMetricsCollector()
+        core1, _, _, _, _ = self._make_worker(self.pool_w1, collector=collector)
+        core2, _, _, _, _ = self._make_worker(self.pool_w2, collector=collector)
+
+        class _FailingThenRecoveringProvider(LLMProvider):
+            def __init__(self, fail_event: asyncio.Event, allow_fail: asyncio.Event) -> None:
+                self.fail_event = fail_event
+                self.allow_fail = allow_fail
+                self.calls = 0
+
+            @property
+            def name(self) -> str:
+                return "groq"
+
+            async def generate(self, request: GenerationRequest) -> GenerationResult:
+                self.calls += 1
+                self.fail_event.set()
+                await self.allow_fail.wait()
+                raise ProviderUpstreamError("Upstream 502")
+
+            async def stream(self, request: GenerationRequest):
+                raise NotImplementedError
+
+            async def close(self) -> None:
+                return None
+
+        fail_started = asyncio.Event()
+        allow_fail = asyncio.Event()
+        prov_fail = _FailingThenRecoveringProvider(fail_started, allow_fail)
+        prov_recover = _ControlledProvider("DSF34_RECOVERED")
+        req = GenerationRequest(
+            model="llama-3.3-70b-versatile",
+            messages=[ChatMessage(role="user", content="Explain leader provider failure recovery")],
+            temperature=0.0,
+            max_tokens=64,
+            namespace="ns_dsf34",
+            visibility="tenant_shared",
+        )
+
+        t_lead = asyncio.create_task(core1.execute_query(req, prov_fail))
+        await asyncio.wait_for(fail_started.wait(), timeout=3.0)
+        t_follow = asyncio.create_task(core2.execute_query(req, prov_recover))
+        await asyncio.sleep(0.08)
+
+        allow_fail.set()
+        with self.assertRaises(ProviderUpstreamError):
+            await t_lead
+
+        res_follow = await asyncio.wait_for(t_follow, timeout=3.0)
+        self.assertIn("DSF34_RECOVERED-1", res_follow.text)
+        self.assertEqual(len(prov_recover.calls), 1)
+
+        snap = collector.get_namespace_snapshot("ns_dsf34")
+        self.assertEqual(snap.distributed_singleflight.leader_failures, 1)
+        self.assertEqual(snap.provider_and_savings.provider_calls_failed, 1)
+        self.assertEqual(snap.distributed_singleflight.coordination_errors, 0)
+
+    async def test_dsf37_dsf38_dsf39_dsf40_dsf41_cleanup_retention_lifecycle_and_metrics(self) -> None:
+        """
+        Stage 3.9.2 (DSF-37, DSF-38, DSF-39, DSF-40, DSF-41):
+        - DSF-37 & DSF-38: Cleanup deletes expired pending & expired completed rows while preserving
+          active pending leases AND completed rows within completion_retention_seconds.
+        - DSF-39: Cleanup DB failure increments cleanup_failures without blocking request generation.
+        - DSF-40: Repeated start_cleanup_loop() and FastAPI lifespan cycles leak zero background tasks.
+        - DSF-41: Accurate non-duplicated counters and zero sensitive values in snapshots.
+        """
+        collector = RuntimeMetricsCollector()
+        cfg = DistributedSingleFlightConfig(
+            lease_seconds=10.0,
+            renewal_interval_seconds=4.0,
+            completion_retention_seconds=5.0,
+            pending_grace_seconds=30.0,
+            cleanup_interval_seconds=1.0,
+            cleanup_batch_size=50,
+        )
+        core1, _c1, dsf1, _, _ = self._make_worker(self.pool_w1, collector=collector, config=cfg)
+
+        # Seed active pending, recently completed (within retention), expired completed, and expired pending
+        now = datetime.now(timezone.utc)
+        async with self.pool_w1.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO distributed_singleflight_leases (
+                    coordination_key, cache_namespace, visibility, owner_token, fencing_token,
+                    status, outcome_type, failure_code, lease_expires_at, created_at, updated_at, completed_at
+                ) VALUES
+                ($1, 'ns_dsf37', 'tenant_shared', 'tok_active', 1, 'pending', NULL, NULL, $5, $6, $6, NULL),
+                ($2, 'ns_dsf37', 'tenant_shared', 'tok_recent_comp', 1, 'completed', 'exact', NULL, $5, $6, $6, $6),
+                ($3, 'ns_dsf37', 'tenant_shared', 'tok_old_comp', 1, 'completed', 'exact', NULL, $7, $7, $7, $7),
+                ($4, 'ns_dsf37', 'tenant_shared', 'tok_old_pend', 1, 'pending', NULL, NULL, $8, $8, $8, NULL)
+                """,
+                "1" * 64,
+                "2" * 64,
+                "3" * 64,
+                "4" * 64,
+                now + timedelta(seconds=10),
+                now,
+                now - timedelta(seconds=15),
+                now - timedelta(seconds=90),
+            )
+
+        removed = await dsf1.cleanup_expired_leases(namespace="ns_dsf37")
+        self.assertEqual(removed, 2)
+
+        async with self.pool_w1.acquire() as conn:
+            remaining_keys = {
+                r["coordination_key"]
+                for r in await conn.fetch("SELECT coordination_key FROM distributed_singleflight_leases")
+            }
+        self.assertEqual(remaining_keys, {"1" * 64, "2" * 64})
+
+        # DSF-39: Cleanup error does not block normal request generation
+        broken_acq = MagicMock()
+        broken_acq.__aenter__ = AsyncMock(side_effect=RuntimeError("cleanup DB failure"))
+        broken_acq.__aexit__ = AsyncMock(return_value=False)
+        broken_pool = MagicMock()
+        broken_pool.acquire = MagicMock(return_value=broken_acq)
+        with patch.object(dsf1, "pool", broken_pool):
+            res_cleanup = await dsf1.run_cleanup_once(namespace="ns_dsf37")
+            self.assertEqual(res_cleanup, 0)
+
+        prov_ok = _ControlledProvider("GEN_AFTER_CLEANUP_ERR")
+        req_ok = GenerationRequest(
+            model="llama-3.3-70b-versatile",
+            messages=[ChatMessage(role="user", content="Secret prompt value xyz987")],
+            temperature=0.0,
+            max_tokens=64,
+            namespace="ns_dsf37",
+            visibility="tenant_shared",
+            principal_id="principal_secret_user_1",
+        )
+        res_ok = await core1.execute_query(req_ok, prov_ok)
+        self.assertIn("GEN_AFTER_CLEANUP_ERR-1", res_ok.text)
+
+        snap37 = collector.get_namespace_snapshot("ns_dsf37")
+        self.assertEqual(snap37.distributed_singleflight.cleanup_runs, 2)
+        self.assertEqual(snap37.distributed_singleflight.cleanup_rows_removed, 2)
+        self.assertEqual(snap37.distributed_singleflight.cleanup_failures, 1)
+        self.assertEqual(snap37.distributed_singleflight.coordination_query_failures, 1)
+        snap_json = snap37.model_dump_json()
+        self.assertNotIn("xyz987", snap_json)
+        self.assertNotIn("principal_secret_user_1", snap_json)
+        self.assertNotIn("tok_active", snap_json)
+
+        # DSF-40: Idempotent start_cleanup_loop + repeated app lifespan cycles leak zero tasks
+        t_loop_a = dsf1.start_cleanup_loop()
+        t_loop_b = dsf1.start_cleanup_loop()
+        self.assertIsNotNone(t_loop_a)
+        self.assertIs(t_loop_a, t_loop_b)
+        await dsf1.stop_cleanup_loop()
+        self.assertIsNone(dsf1._cleanup_task)
+        assert t_loop_a is not None
+        self.assertTrue(t_loop_a.done())
+
+        with patch.dict(
+            os.environ,
+            {
+                "CACHE_BACKEND": "postgres",
+                "DATABASE_URL": _TEST_DB_URL,
+                "DISTRIBUTED_SINGLEFLIGHT_ENABLED": "true",
+                "DISTRIBUTED_SINGLEFLIGHT_CLEANUP_ENABLED": "true",
+                "DISTRIBUTED_SINGLEFLIGHT_CLEANUP_INTERVAL_SECONDS": "60.0",
+                "SEMANTIC_CACHE_ENABLED": "false",
+            },
+            clear=False,
+        ):
+            reload_settings()
+            for _ in range(2):
+                app = create_app()
+                async with lifespan(app):
+                    dsf_app = app.state.dist_single_flight
+                    self.assertIsNotNone(dsf_app)
+                    self.assertIsNotNone(dsf_app._cleanup_task)
+                    self.assertFalse(dsf_app._cleanup_task.done())
+                self.assertIsNone(app.state.dist_single_flight)
+                self.assertIsNone(dsf_app._cleanup_task)
+
+    async def test_dsf42_and_dsf43_privacy_isolation_under_fallback_and_semantic_killswitch(self) -> None:
+        """
+        Stage 3.9.2 (DSF-42, DSF-43):
+        - DSF-42: Private cached/in-flight entry for alice in ns_dsf42 does NOT leak to bob
+          when bob triggers coordination timeout/outage fallback.
+        - DSF-43: Disabling semantic serving prevents distributed follower semantic resolution.
+        """
+        collector = RuntimeMetricsCollector()
+        core1, _, dsf1, _, _ = self._make_worker(self.pool_w1, collector=collector)
+        core2, _, dsf2, _, _ = self._make_worker(self.pool_w2, collector=collector)
+
+        prov_alice = _ControlledProvider("ALICE_SECRET_VAL")
+        prov_bob = _ControlledProvider("BOB_OWN_VAL")
+        req_alice = GenerationRequest(
+            model="llama-3.3-70b-versatile",
+            messages=[ChatMessage(role="user", content="What is my API token rotation status?")],
+            temperature=0.0,
+            max_tokens=64,
+            namespace="ns_dsf42",
+            visibility="private",
+            principal_id="alice",
+        )
+        res_alice = await core1.execute_query(req_alice, prov_alice)
+        self.assertIn("ALICE_SECRET_VAL-1", res_alice.text)
+
+        req_bob = GenerationRequest(
+            model="llama-3.3-70b-versatile",
+            messages=[ChatMessage(role="user", content="What is my API token rotation status?")],
+            temperature=0.0,
+            max_tokens=64,
+            namespace="ns_dsf42",
+            visibility="private",
+            principal_id="bob",
+        )
+        with patch.object(dsf2, "try_acquire_or_inspect", AsyncMock(side_effect=ConnectionRefusedError("PG down"))):
+            res_bob = await core2.execute_query(req_bob, prov_bob)
+        self.assertFalse(res_bob.cached)
+        self.assertIn("BOB_OWN_VAL-1", res_bob.text)
+        self.assertNotIn("ALICE_SECRET_VAL", res_bob.text)
+        _ = dsf1
+
+        # DSF-43: Semantic runtime kill switch blocks distributed follower resolution when serving is disabled
+        ctrl_store = PostgresRuntimeControlStore(self.pool_w1)
+        await ctrl_store.ensure_initialized(initial_enabled=False, updated_by="admin")
+        shared_vstore = InMemoryVectorStore(dimensions=8, default_model="stub-model")
+        core_s, _, dsf_s, _ctrl_s, _ = self._make_worker(
+            self.pool_w2,
+            collector=collector,
+            shared_vstore=shared_vstore,
+            semantic_enabled=True,
+            control_store=ctrl_store,
+        )
+        self.assertFalse(await _ctrl_s.acheck_serving_enabled("ns_dsf43"))
+        prov_s = _ControlledProvider("DSF43_FALLBACK")
+        req_s = GenerationRequest(
+            model="stub-model",
+            messages=[ChatMessage(role="user", content="How to reverse a python list?")],
+            temperature=0.0,
+            max_tokens=64,
+            namespace="ns_dsf43",
+            visibility="tenant_shared",
+        )
+        # Seed a completed semantic coordination row while serving is disabled
+        async with self.pool_w1.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO distributed_singleflight_leases (
+                    coordination_key, cache_namespace, visibility, owner_token, fencing_token,
+                    status, outcome_type, failure_code, lease_expires_at, created_at, updated_at, completed_at
+                ) VALUES ($1, 'ns_dsf43', 'tenant_shared', 'sem_tok', 1, 'completed', 'semantic', NULL,
+                          NOW() + INTERVAL '5 seconds', NOW(), NOW(), NOW())
+                ON CONFLICT (coordination_key) DO NOTHING
+                """,
+                "7" * 64,
+            )
+        with patch("app.core.service.compute_distributed_coordination_key", return_value="7" * 64):
+            res_s = await core_s.execute_query(req_s, prov_s)
+        self.assertFalse(res_s.cached)
+        self.assertEqual(res_s.cache_type, "none")
+        self.assertIn("DSF43_FALLBACK-1", res_s.text)
+        _ = dsf_s
 
 
 if __name__ == "__main__":

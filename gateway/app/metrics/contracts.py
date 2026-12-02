@@ -152,10 +152,11 @@ class LatencyMetrics(BaseModel):
     compatibility_validation_latency_ms: LatencySummary = Field(default_factory=LatencySummary)
     distributed_singleflight_wait_latency_ms: LatencySummary = Field(default_factory=LatencySummary)
     distributed_singleflight_database_latency_ms: LatencySummary = Field(default_factory=LatencySummary)
+    distributed_singleflight_cleanup_latency_ms: LatencySummary = Field(default_factory=LatencySummary)
 
 
 class DistributedSingleFlightMetrics(BaseModel):
-    """Telemetry for PostgreSQL-backed distributed SingleFlight coordination (Stage 3.9)."""
+    """Telemetry for PostgreSQL-backed distributed SingleFlight coordination (Stage 3.9 / 3.9.2)."""
     leader_claims: int = 0
     follower_joins: int = 0
     coalesced_successes: int = 0
@@ -165,6 +166,13 @@ class DistributedSingleFlightMetrics(BaseModel):
     follower_timeouts: int = 0
     fencing_rejections: int = 0
     coordination_errors: int = 0
+    coordination_connection_failures: int = 0
+    coordination_query_failures: int = 0
+    uncoordinated_fallbacks: int = 0
+    lease_renewal_failures: int = 0
+    cleanup_runs: int = 0
+    cleanup_rows_removed: int = 0
+    cleanup_failures: int = 0
     provider_calls_saved: int = 0
 
 

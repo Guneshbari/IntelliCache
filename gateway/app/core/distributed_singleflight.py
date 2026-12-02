@@ -19,6 +19,7 @@ Privacy & Security Invariants:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -26,7 +27,7 @@ import json
 import logging
 import secrets
 import time
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, Optional, Tuple
 
 from .contracts import (
     CACHE_VISIBILITY_PRIVATE,
@@ -79,6 +80,41 @@ class _LeaseExpiredDuringFinalizationError(Exception):
     """Internal rollback signal when wall-clock lease validity lapses mid-transaction."""
 
 
+class _AcquireTimeoutError(ConnectionError, asyncio.TimeoutError):
+    """Raised when acquiring a PostgreSQL coordination connection exceeds its timeout."""
+
+
+class MalformedCoordinationStateError(RuntimeError):
+    """Raised when a PostgreSQL coordination row violates expected state invariants."""
+
+
+_CONNECTION_ERROR_CLASS_NAMES = frozenset(
+    {
+        "PostgresConnectionError",
+        "CannotConnectNowError",
+        "InterfaceError",
+        "TooManyConnectionsError",
+        "ConnectionDoesNotExistError",
+    }
+)
+
+
+def classify_coordination_error(exc: BaseException, *, during_acquire: bool = False) -> str:
+    """
+    Classifies a PostgreSQL coordination failure as `'connection'` or `'query'`
+    so telemetry distinguishes pool/network outages from SQL/state errors.
+    """
+    if isinstance(exc, (_AcquireTimeoutError, ConnectionError, OSError)):
+        return "connection"
+    if any(cls.__name__ in _CONNECTION_ERROR_CLASS_NAMES for cls in type(exc).__mro__):
+        return "connection"
+    if during_acquire and isinstance(exc, asyncio.TimeoutError):
+        return "connection"
+    return "query"
+
+
+_VALID_LEASE_STATUSES = ("pending", "completed", "failed", "expired")
+_VALID_OUTCOME_TYPES = ("exact", "semantic")
 _DEFAULT_QUERY_TIMEOUT_SECONDS = 2.0
 
 
@@ -91,6 +127,9 @@ class DistributedSingleFlightConfig:
     follower_wait_timeout_seconds: float = 35.0
     poll_interval_seconds: float = 0.05
     poll_max_interval_seconds: float = 0.25
+    cleanup_enabled: bool = True
+    cleanup_interval_seconds: float = 60.0
+    pending_grace_seconds: float = 60.0
     cleanup_batch_size: int = 100
     query_timeout_seconds: float = _DEFAULT_QUERY_TIMEOUT_SECONDS
     max_claim_attempts: int = 3
@@ -109,12 +148,28 @@ class DistributedSingleFlightConfig:
             )
         if self.poll_interval_seconds <= 0.0 or self.poll_interval_seconds > 5.0:
             raise ValueError(f"poll_interval_seconds must be in (0.0, 5.0], got {self.poll_interval_seconds}.")
+        if self.poll_max_interval_seconds <= 0.0 or self.poll_max_interval_seconds > 10.0:
+            raise ValueError(
+                f"poll_max_interval_seconds must be in (0.0, 10.0], got {self.poll_max_interval_seconds}."
+            )
+        if self.cleanup_interval_seconds < 1.0 or self.cleanup_interval_seconds > 86400.0:
+            raise ValueError(
+                f"cleanup_interval_seconds must be in [1.0, 86400.0], got {self.cleanup_interval_seconds}."
+            )
+        if self.pending_grace_seconds < 5.0 or self.pending_grace_seconds > 86400.0:
+            raise ValueError(
+                f"pending_grace_seconds must be in [5.0, 86400.0], got {self.pending_grace_seconds}."
+            )
         if self.cleanup_batch_size < 1 or self.cleanup_batch_size > 10000:
             raise ValueError(f"cleanup_batch_size must be in [1, 10000], got {self.cleanup_batch_size}.")
         if self.query_timeout_seconds <= 0.0 or self.query_timeout_seconds > 30.0:
             raise ValueError(f"query_timeout_seconds must be in (0.0, 30.0], got {self.query_timeout_seconds}.")
         if self.max_claim_attempts < 1 or self.max_claim_attempts > 10:
             raise ValueError(f"max_claim_attempts must be in [1, 10], got {self.max_claim_attempts}.")
+        if self.completion_retention_seconds < 0.0 or self.completion_retention_seconds > 300.0:
+            raise ValueError(
+                f"completion_retention_seconds must be in [0.0, 300.0], got {self.completion_retention_seconds}."
+            )
 
 
 @dataclass(frozen=True)
@@ -215,7 +270,58 @@ def compute_distributed_coordination_key(
 def _as_utc(dt: Any) -> datetime:
     if isinstance(dt, datetime):
         return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    raise RuntimeError(f"Expected datetime from PostgreSQL, got {type(dt).__name__}.")
+    raise MalformedCoordinationStateError(f"Expected datetime from PostgreSQL, got {type(dt).__name__}.")
+
+
+def _snapshot_from_row(row: Any) -> DistributedLeaseSnapshot:
+    """Validates and normalizes a PostgreSQL coordination row into a `DistributedLeaseSnapshot`."""
+    try:
+        coordination_key = str(row["coordination_key"] or "").strip()
+        status = str(row["status"] or "").strip()
+        owner_token = str(row["owner_token"] or "").strip()
+        fencing_token = int(row["fencing_token"])
+        outcome_type = row["outcome_type"]
+        failure_code = row["failure_code"]
+        lease_expires_at = _as_utc(row["lease_expires_at"])
+        updated_at = _as_utc(row["updated_at"])
+        completed_at = _as_utc(row["completed_at"]) if row["completed_at"] is not None else None
+    except MalformedCoordinationStateError:
+        raise
+    except Exception as exc:
+        raise MalformedCoordinationStateError(f"Malformed distributed lease row: {type(exc).__name__}") from exc
+
+    if not coordination_key or not owner_token or fencing_token < 1:
+        raise MalformedCoordinationStateError("Malformed distributed lease identity/fencing metadata.")
+    if status not in _VALID_LEASE_STATUSES:
+        raise MalformedCoordinationStateError(f"Unexpected distributed lease status: '{status}'.")
+    if status == "completed" and outcome_type not in _VALID_OUTCOME_TYPES:
+        raise MalformedCoordinationStateError(
+            f"Completed distributed lease has invalid outcome_type: {outcome_type!r}."
+        )
+    if outcome_type is not None and outcome_type not in _VALID_OUTCOME_TYPES:
+        raise MalformedCoordinationStateError(f"Unexpected distributed lease outcome_type: {outcome_type!r}.")
+
+    return DistributedLeaseSnapshot(
+        coordination_key=coordination_key,
+        status=status,
+        owner_token=owner_token,
+        fencing_token=fencing_token,
+        outcome_type=str(outcome_type) if outcome_type is not None else None,
+        failure_code=str(failure_code) if failure_code is not None else None,
+        lease_expires_at=lease_expires_at,
+        updated_at=updated_at,
+        completed_at=completed_at,
+    )
+
+
+def _validate_lease_handle(lease: DistributedLease) -> None:
+    if (
+        not isinstance(lease, DistributedLease)
+        or not (lease.coordination_key or "").strip()
+        or not (lease.owner_token or "").strip()
+        or int(lease.fencing_token) < 1
+    ):
+        raise ValueError("DistributedLease handle is missing verified coordination_key/owner_token/fencing_token.")
 
 
 class PostgresDistributedSingleFlight:
@@ -239,6 +345,9 @@ class PostgresDistributedSingleFlight:
         self._metrics_collector = metrics_collector
         self._owner_token_factory = owner_token_factory or (lambda: secrets.token_hex(24))
         self._cleanup_counter = 0
+        self._cleanup_lock = asyncio.Lock()
+        self._cleanup_task: Optional[asyncio.Task[None]] = None
+        self._opportunistic_cleanup_task: Optional[asyncio.Task[None]] = None
 
     def _collector(self) -> RuntimeMetricsCollector:
         return self._metrics_collector if self._metrics_collector is not None else get_metrics_collector()
@@ -246,6 +355,28 @@ class PostgresDistributedSingleFlight:
     def _record_db_latency(self, namespace: str, start_perf: float) -> None:
         elapsed_ms = (time.perf_counter() - start_perf) * 1000.0
         self._collector().record_latency(namespace, "distributed_singleflight_database_latency_ms", elapsed_ms)
+
+    @contextlib.asynccontextmanager
+    async def _acquire_conn(self, timeout_seconds: Optional[float] = None) -> AsyncIterator[Any]:
+        """Acquires a pooled PostgreSQL connection bounded by `timeout_seconds`."""
+        acq = self.pool.acquire()
+        acquire_timeout = max(0.05, float(timeout_seconds or self.config.query_timeout_seconds))
+        entered = False
+        try:
+            try:
+                conn = await asyncio.wait_for(acq.__aenter__(), timeout=acquire_timeout)
+            except asyncio.TimeoutError as exc:
+                raise _AcquireTimeoutError("Timed out acquiring PostgreSQL coordination connection.") from exc
+            entered = True
+            yield conn
+        except BaseException as exc:
+            if entered:
+                with contextlib.suppress(Exception):
+                    await acq.__aexit__(type(exc), exc, exc.__traceback__)
+            raise
+        else:
+            if entered:
+                await acq.__aexit__(None, None, None)
 
     async def try_acquire_or_inspect(
         self,
@@ -272,7 +403,7 @@ class PostgresDistributedSingleFlight:
 
         db_start = time.perf_counter()
         try:
-            async with self.pool.acquire() as conn:
+            async with self._acquire_conn(timeout) as conn:
                 async with conn.transaction():
                     # Atomic upsert: succeeds only when no row exists or the existing row is
                     # reclaimable (failed, expired, expired pending lease, expired completion grace,
@@ -291,7 +422,8 @@ class PostgresDistributedSingleFlight:
                         ) VALUES (
                             $1, $2, $3, $4,
                             1, 'pending', NULL, NULL,
-                            NOW() + make_interval(secs => $5), NOW(), NOW(), NULL
+                            clock_timestamp() + make_interval(secs => $5),
+                            clock_timestamp(), clock_timestamp(), NULL
                         )
                         ON CONFLICT (coordination_key) DO UPDATE SET
                             cache_namespace = EXCLUDED.cache_namespace,
@@ -301,14 +433,14 @@ class PostgresDistributedSingleFlight:
                             status = 'pending',
                             outcome_type = NULL,
                             failure_code = NULL,
-                            lease_expires_at = NOW() + make_interval(secs => $5),
-                            updated_at = NOW(),
+                            lease_expires_at = clock_timestamp() + make_interval(secs => $5),
+                            updated_at = clock_timestamp(),
                             completed_at = NULL
                         WHERE
                             distributed_singleflight_leases.status IN ('failed', 'expired')
                             OR (
                                 distributed_singleflight_leases.status IN ('pending', 'completed')
-                                AND distributed_singleflight_leases.lease_expires_at <= NOW()
+                                AND distributed_singleflight_leases.lease_expires_at <= clock_timestamp()
                             )
                             OR (
                                 $6::timestamptz IS NOT NULL
@@ -321,7 +453,7 @@ class PostgresDistributedSingleFlight:
                             lease_expires_at,
                             COALESCE(
                                 (
-                                    SELECT status = 'pending' AND lease_expires_at <= NOW()
+                                    SELECT status = 'pending' AND lease_expires_at <= clock_timestamp()
                                     FROM existing
                                 ),
                                 FALSE
@@ -364,18 +496,7 @@ class PostgresDistributedSingleFlight:
                     )
                     if row is None:
                         return None, None
-                    snap = DistributedLeaseSnapshot(
-                        coordination_key=row["coordination_key"],
-                        status=str(row["status"]),
-                        owner_token=str(row["owner_token"]),
-                        fencing_token=int(row["fencing_token"]),
-                        outcome_type=row["outcome_type"],
-                        failure_code=row["failure_code"],
-                        lease_expires_at=_as_utc(row["lease_expires_at"]),
-                        updated_at=_as_utc(row["updated_at"]),
-                        completed_at=_as_utc(row["completed_at"]) if row["completed_at"] else None,
-                    )
-                    return None, snap
+                    return None, _snapshot_from_row(row)
         finally:
             self._record_db_latency(ns, db_start)
 
@@ -385,14 +506,15 @@ class PostgresDistributedSingleFlight:
         active unexpired `'pending'` status still hold.
         Returns updated `DistributedLease` if renewed, or `None` if lease ownership was lost/expired.
         """
+        _validate_lease_handle(lease)
         db_start = time.perf_counter()
         try:
-            async with self.pool.acquire() as conn:
+            async with self._acquire_conn() as conn:
                 row = await conn.fetchrow(
                     """
                     UPDATE distributed_singleflight_leases
-                    SET lease_expires_at = NOW() + make_interval(secs => $4),
-                        updated_at = NOW()
+                    SET lease_expires_at = clock_timestamp() + make_interval(secs => $4),
+                        updated_at = clock_timestamp()
                     WHERE coordination_key = $1
                       AND owner_token = $2
                       AND fencing_token = $3
@@ -431,6 +553,7 @@ class PostgresDistributedSingleFlight:
         Launches a background renewal loop while upstream work is executing.
         Signals `lost_event` and invokes `on_lease_lost` if another worker acquires fencing.
         """
+        _validate_lease_handle(lease)
         lost_event = asyncio.Event()
         current_lease = lease
 
@@ -443,7 +566,12 @@ class PostgresDistributedSingleFlight:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    self._collector().record_distributed_singleflight_coordination_error(
+                    collector = self._collector()
+                    collector.record_distributed_singleflight_coordination_error(
+                        current_lease.cache_namespace,
+                        category=classify_coordination_error(exc),
+                    )
+                    collector.record_distributed_singleflight_lease_renewal_failure(
                         current_lease.cache_namespace
                     )
                     logger.warning(
@@ -454,6 +582,9 @@ class PostgresDistributedSingleFlight:
                     continue
 
                 if updated is None:
+                    self._collector().record_distributed_singleflight_lease_renewal_failure(
+                        current_lease.cache_namespace
+                    )
                     lost_event.set()
                     if on_lease_lost is not None:
                         try:
@@ -485,12 +616,13 @@ class PostgresDistributedSingleFlight:
         only if `owner_token` and `fencing_token` still own the active lease.
         Returns True if committed, False if rejected by fencing (stale leader).
         """
+        _validate_lease_handle(lease)
         if outcome_type not in ("exact", "semantic"):
             raise ValueError(f"Unsupported completion outcome_type: '{outcome_type}'.")
         retention = self._completion_retention_seconds()
         db_start = time.perf_counter()
         try:
-            async with self.pool.acquire() as conn:
+            async with self._acquire_conn() as conn:
                 row = await conn.fetchrow(
                     _COMPLETE_LEASE_SQL,
                     lease.coordination_key,
@@ -525,6 +657,7 @@ class PostgresDistributedSingleFlight:
         If the lease is stale, expired, reclaimed, or missing, returns `False`
         without writing to `cache_entries` and records a fencing rejection.
         """
+        _validate_lease_handle(lease)
         if not hasattr(cache, "set_on_connection"):
             raise TypeError(
                 "persist_exact_and_complete requires a cache backend implementing set_on_connection()."
@@ -533,7 +666,7 @@ class PostgresDistributedSingleFlight:
         db_start = time.perf_counter()
         try:
             try:
-                async with self.pool.acquire() as conn:
+                async with self._acquire_conn() as conn:
                     async with conn.transaction():
                         lease_row = await conn.fetchrow(
                             _LOCK_AND_CHECK_LEASE_SQL,
@@ -596,19 +729,21 @@ class PostgresDistributedSingleFlight:
         Atomically marks the coordination row `'failed'` so waiting followers can stop polling
         and recover immediately. Enforces owner & fencing token match.
         """
+        _validate_lease_handle(lease)
         clean_code = (failure_code or "LEADER_FAILED").strip()[:64]
+        retention = self._completion_retention_seconds()
         db_start = time.perf_counter()
         try:
-            async with self.pool.acquire() as conn:
+            async with self._acquire_conn() as conn:
                 row = await conn.fetchrow(
                     """
                     UPDATE distributed_singleflight_leases
                     SET status = 'failed',
                         outcome_type = NULL,
                         failure_code = $4,
-                        lease_expires_at = NOW() + INTERVAL '5 seconds',
-                        completed_at = NOW(),
-                        updated_at = NOW()
+                        lease_expires_at = clock_timestamp() + make_interval(secs => $5),
+                        completed_at = clock_timestamp(),
+                        updated_at = clock_timestamp()
                     WHERE coordination_key = $1
                       AND owner_token = $2
                       AND fencing_token = $3
@@ -619,6 +754,7 @@ class PostgresDistributedSingleFlight:
                     lease.owner_token,
                     lease.fencing_token,
                     clean_code,
+                    float(retention),
                     timeout=self.config.query_timeout_seconds,
                 )
             if row is None:
@@ -655,32 +791,62 @@ class PostgresDistributedSingleFlight:
                     self._collector().record_latency(ns, "distributed_singleflight_wait_latency_ms", waited_ms)
                     return DistributedWaitResult(status="timeout", waited_ms=waited_ms)
 
-                await asyncio.sleep(min(sleep_s, max(0.005, remaining)))
+                await asyncio.sleep(min(sleep_s, remaining))
                 sleep_s = min(max_sleep_s, sleep_s * 1.5)
 
+                poll_remaining = deadline - time.perf_counter()
+                if poll_remaining <= 0:
+                    waited_ms = (time.perf_counter() - start_perf) * 1000.0
+                    self._collector().record_distributed_singleflight_follower_timeout(ns)
+                    self._collector().record_latency(ns, "distributed_singleflight_wait_latency_ms", waited_ms)
+                    return DistributedWaitResult(status="timeout", waited_ms=waited_ms)
+
+                poll_timeout = min(self.config.query_timeout_seconds, max(0.05, poll_remaining))
                 db_start = time.perf_counter()
                 try:
-                    async with self.pool.acquire() as conn:
+                    async with self._acquire_conn(poll_timeout) as conn:
                         row = await conn.fetchrow(
                             """
                             SELECT coordination_key, status, owner_token, fencing_token,
                                    outcome_type, failure_code, lease_expires_at, updated_at,
-                                   completed_at, (lease_expires_at <= NOW()) AS is_expired
+                                   completed_at, (lease_expires_at <= clock_timestamp()) AS is_expired
                             FROM distributed_singleflight_leases
                             WHERE coordination_key = $1
                             """,
                             coordination_key,
-                            timeout=self.config.query_timeout_seconds,
+                            timeout=poll_timeout,
                         )
+                    if row is None:
+                        waited_ms = (time.perf_counter() - start_perf) * 1000.0
+                        self._collector().record_latency(ns, "distributed_singleflight_wait_latency_ms", waited_ms)
+                        return DistributedWaitResult(status="expired", waited_ms=waited_ms)
+                    snap = _snapshot_from_row(row)
+                    is_expired = bool(row["is_expired"])
                     consecutive_errors = 0
                 except asyncio.CancelledError:
                     raise
+                except MalformedCoordinationStateError as mal_exc:
+                    self._collector().record_distributed_singleflight_coordination_error(ns, category="query")
+                    waited_ms = (time.perf_counter() - start_perf) * 1000.0
+                    self._collector().record_latency(ns, "distributed_singleflight_wait_latency_ms", waited_ms)
+                    logger.warning(
+                        "Distributed SingleFlight malformed coordination state for ns='%s': %s",
+                        ns,
+                        mal_exc,
+                    )
+                    return DistributedWaitResult(
+                        status="error",
+                        failure_code="MALFORMED_COORDINATION_STATE",
+                        waited_ms=waited_ms,
+                    )
                 except Exception as exc:
-                    self._collector().record_distributed_singleflight_coordination_error(ns)
+                    cat = classify_coordination_error(exc)
+                    self._collector().record_distributed_singleflight_coordination_error(ns, category=cat)
                     consecutive_errors += 1
                     logger.warning(
-                        "Distributed SingleFlight follower poll error (%d) for ns='%s': %s",
+                        "Distributed SingleFlight follower poll error (%d, %s) for ns='%s': %s",
                         consecutive_errors,
+                        cat,
                         ns,
                         type(exc).__name__,
                     )
@@ -693,21 +859,6 @@ class PostgresDistributedSingleFlight:
                     self._record_db_latency(ns, db_start)
 
                 waited_ms = (time.perf_counter() - start_perf) * 1000.0
-                if row is None:
-                    self._collector().record_latency(ns, "distributed_singleflight_wait_latency_ms", waited_ms)
-                    return DistributedWaitResult(status="expired", waited_ms=waited_ms)
-
-                snap = DistributedLeaseSnapshot(
-                    coordination_key=row["coordination_key"],
-                    status=str(row["status"]),
-                    owner_token=str(row["owner_token"]),
-                    fencing_token=int(row["fencing_token"]),
-                    outcome_type=row["outcome_type"],
-                    failure_code=row["failure_code"],
-                    lease_expires_at=_as_utc(row["lease_expires_at"]),
-                    updated_at=_as_utc(row["updated_at"]),
-                    completed_at=_as_utc(row["completed_at"]) if row["completed_at"] else None,
-                )
 
                 # If a different leader already replaced our observed pending leader, continue waiting
                 # cleanly up to the same bounded deadline rather than prematurely re-competing.
@@ -729,7 +880,7 @@ class PostgresDistributedSingleFlight:
                         waited_ms=waited_ms,
                     )
 
-                if snap.status == "expired" or bool(row["is_expired"]):
+                if snap.status == "expired" or is_expired:
                     self._collector().record_latency(ns, "distributed_singleflight_wait_latency_ms", waited_ms)
                     return DistributedWaitResult(
                         status="expired",
@@ -745,48 +896,119 @@ class PostgresDistributedSingleFlight:
         self,
         *,
         batch_size: Optional[int] = None,
-        pending_grace_seconds: float = 60.0,
+        pending_grace_seconds: Optional[float] = None,
+        namespace: str = "default",
     ) -> int:
         """
-        Removes bounded batches of expired or finished non-active coordination rows.
-        Active leases (`lease_expires_at > NOW()` with `status = 'pending'`) are NEVER deleted.
+        Removes bounded batches of expired or finished non-active coordination rows
+        using `FOR UPDATE SKIP LOCKED` and `clock_timestamp()`.
+        Active leases (`lease_expires_at > clock_timestamp()` with `status = 'pending'`)
+        and recently completed rows still within their retention window are NEVER deleted.
         """
         limit = int(batch_size or self.config.cleanup_batch_size)
-        grace = max(5.0, float(pending_grace_seconds))
-        async with self.pool.acquire() as conn:
-            deleted = await conn.fetch(
-                """
-                DELETE FROM distributed_singleflight_leases
-                WHERE coordination_key IN (
-                    SELECT coordination_key
-                    FROM distributed_singleflight_leases
-                    WHERE
-                        (status IN ('completed', 'failed', 'expired') AND lease_expires_at <= NOW())
-                        OR (status = 'pending' AND lease_expires_at <= NOW() - make_interval(secs => $1))
-                    ORDER BY lease_expires_at ASC
-                    LIMIT $2
+        grace_raw = self.config.pending_grace_seconds if pending_grace_seconds is None else pending_grace_seconds
+        grace = max(5.0, float(grace_raw))
+        ns = (namespace or "default").strip()
+        cleanup_start = time.perf_counter()
+        async with self._cleanup_lock:
+            try:
+                async with self._acquire_conn() as conn:
+                    deleted = await conn.fetch(
+                        """
+                        DELETE FROM distributed_singleflight_leases
+                        WHERE coordination_key IN (
+                            SELECT coordination_key
+                            FROM distributed_singleflight_leases
+                            WHERE lease_expires_at <= clock_timestamp()
+                              AND (
+                                  status IN ('completed', 'failed', 'expired')
+                                  OR (
+                                      status = 'pending'
+                                      AND lease_expires_at <= clock_timestamp() - make_interval(secs => $1)
+                                  )
+                              )
+                            ORDER BY lease_expires_at ASC
+                            LIMIT $2
+                            FOR UPDATE SKIP LOCKED
+                        )
+                        RETURNING coordination_key
+                        """,
+                        grace,
+                        limit,
+                        timeout=self.config.query_timeout_seconds,
+                    )
+                removed_count = len(deleted)
+                latency_ms = (time.perf_counter() - cleanup_start) * 1000.0
+                self._collector().record_distributed_singleflight_cleanup_success(
+                    ns,
+                    rows_removed=removed_count,
+                    latency_ms=latency_ms,
                 )
-                RETURNING coordination_key
-                """,
-                grace,
-                limit,
-                timeout=self.config.query_timeout_seconds,
+                return removed_count
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                collector = self._collector()
+                collector.record_distributed_singleflight_cleanup_failure(ns)
+                collector.record_distributed_singleflight_coordination_error(
+                    ns,
+                    category=classify_coordination_error(exc),
+                )
+                raise
+
+    async def run_cleanup_once(self, namespace: str = "default") -> int:
+        """Non-raising bounded cleanup wrapper safe for periodic loops and background tasks."""
+        try:
+            return await self.cleanup_expired_leases(namespace=namespace)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Distributed SingleFlight expired-lease cleanup failed for ns='%s': %s",
+                namespace,
+                type(exc).__name__,
             )
-            return len(deleted)
+            return 0
+
+    def start_cleanup_loop(self) -> Optional[asyncio.Task[None]]:
+        """
+        Starts an idempotent, non-overlapping background cleanup loop for expired leases.
+        Safe to call across repeated startup/shutdown cycles (never spawns duplicate tasks).
+        """
+        if not self.config.cleanup_enabled:
+            return None
+        if self._cleanup_task is not None and not self._cleanup_task.done():
+            return self._cleanup_task
+
+        async def _cleanup_loop() -> None:
+            while True:
+                await asyncio.sleep(self.config.cleanup_interval_seconds)
+                await self.run_cleanup_once()
+
+        self._cleanup_task = asyncio.create_task(_cleanup_loop())
+        return self._cleanup_task
+
+    async def stop_cleanup_loop(self) -> None:
+        """Cancels and drains both periodic and opportunistic cleanup tasks cleanly."""
+        for attr in ("_cleanup_task", "_opportunistic_cleanup_task"):
+            task: Optional[asyncio.Task[None]] = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
 
     def _maybe_schedule_cleanup(self, namespace: str) -> None:
+        if self._cleanup_task is not None and not self._cleanup_task.done():
+            return
         self._cleanup_counter += 1
         if self._cleanup_counter % 50 != 0:
+            return
+        if self._opportunistic_cleanup_task is not None and not self._opportunistic_cleanup_task.done():
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-
-        async def _run_cleanup() -> None:
-            try:
-                await self.cleanup_expired_leases()
-            except Exception:
-                self._collector().record_distributed_singleflight_coordination_error(namespace)
-
-        loop.create_task(_run_cleanup())
+        self._opportunistic_cleanup_task = loop.create_task(self.run_cleanup_once(namespace=namespace))

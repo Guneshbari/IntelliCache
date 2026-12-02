@@ -92,6 +92,7 @@ async def _cleanup_gateway_resources(
     cache: Optional[BaseCache] = None,
     pool: Optional[asyncpg.Pool] = None,
     shadow_service: Optional[ShadowEvaluationService] = None,
+    dist_single_flight: Optional[PostgresDistributedSingleFlight] = None,
 ) -> list[Exception]:
     """
     Cleans up gateway infrastructure resources independently.
@@ -106,6 +107,14 @@ async def _cleanup_gateway_resources(
             await shadow_service.stop()
         except Exception as exc:
             logger.error("Error stopping shadow evaluation service: %s", exc)
+            errors.append(exc)
+
+    # 0b. Stop distributed SingleFlight cleanup tasks before closing PostgreSQL pool
+    if dist_single_flight is not None:
+        try:
+            await dist_single_flight.stop_cleanup_loop()
+        except Exception as exc:
+            logger.error("Error stopping distributed SingleFlight cleanup loop: %s", exc)
             errors.append(exc)
 
     # 1. Close semantic cache (which closes owned embedding provider and vector store independently)
@@ -197,7 +206,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                     renewal_interval_seconds=settings.distributed_singleflight_renewal_interval_seconds,
                     follower_wait_timeout_seconds=settings.distributed_singleflight_follower_wait_timeout_seconds,
                     poll_interval_seconds=settings.distributed_singleflight_poll_interval_seconds,
+                    poll_max_interval_seconds=settings.distributed_singleflight_poll_max_interval_seconds,
+                    cleanup_enabled=settings.distributed_singleflight_cleanup_enabled,
+                    cleanup_interval_seconds=settings.distributed_singleflight_cleanup_interval_seconds,
+                    pending_grace_seconds=settings.distributed_singleflight_pending_grace_seconds,
                     cleanup_batch_size=settings.distributed_singleflight_cleanup_batch_size,
+                    query_timeout_seconds=settings.distributed_singleflight_query_timeout_seconds,
                     max_claim_attempts=settings.distributed_singleflight_max_claim_attempts,
                     completion_retention_seconds=settings.distributed_singleflight_completion_retention_seconds,
                 )
@@ -405,6 +419,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             app.state.semantic_serving_controller = sync_semantic_serving_controller_from_settings(settings)
 
         set_distributed_singleflight(dist_single_flight)
+        if dist_single_flight is not None:
+            dist_single_flight.start_cleanup_loop()
         set_query_cache(cache)
         set_vector_store(vector_store)
         set_semantic_cache(semantic_cache)
@@ -420,6 +436,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 cache=cache,
                 pool=pool,
                 shadow_service=shadow_service,
+                dist_single_flight=dist_single_flight,
             )
         finally:
             if settings.cache_backend == "postgres":
@@ -452,6 +469,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 cache=cache,
                 pool=pool,
                 shadow_service=shadow_service,
+                dist_single_flight=dist_single_flight,
             )
         finally:
             if settings.cache_backend == "postgres":

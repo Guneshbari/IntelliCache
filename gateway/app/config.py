@@ -325,6 +325,21 @@ class Settings(BaseModel):
     distributed_singleflight_poll_interval_seconds: float = Field(
         default_factory=lambda: float(os.getenv("DISTRIBUTED_SINGLEFLIGHT_POLL_INTERVAL_SECONDS", "0.05"))
     )
+    distributed_singleflight_poll_max_interval_seconds: float = Field(
+        default_factory=lambda: float(os.getenv("DISTRIBUTED_SINGLEFLIGHT_POLL_MAX_INTERVAL_SECONDS", "0.25"))
+    )
+    distributed_singleflight_query_timeout_seconds: float = Field(
+        default_factory=lambda: float(os.getenv("DISTRIBUTED_SINGLEFLIGHT_QUERY_TIMEOUT_SECONDS", "2.0"))
+    )
+    distributed_singleflight_cleanup_enabled: bool = Field(
+        default_factory=lambda: os.getenv("DISTRIBUTED_SINGLEFLIGHT_CLEANUP_ENABLED", "true").lower() in ("true", "1", "yes")
+    )
+    distributed_singleflight_cleanup_interval_seconds: float = Field(
+        default_factory=lambda: float(os.getenv("DISTRIBUTED_SINGLEFLIGHT_CLEANUP_INTERVAL_SECONDS", "60.0"))
+    )
+    distributed_singleflight_pending_grace_seconds: float = Field(
+        default_factory=lambda: float(os.getenv("DISTRIBUTED_SINGLEFLIGHT_PENDING_GRACE_SECONDS", "60.0"))
+    )
     distributed_singleflight_cleanup_batch_size: int = Field(
         default_factory=lambda: int(os.getenv("DISTRIBUTED_SINGLEFLIGHT_CLEANUP_BATCH_SIZE", "100"))
     )
@@ -651,6 +666,26 @@ class Settings(BaseModel):
         if self.distributed_singleflight_poll_interval_seconds <= 0.0 or self.distributed_singleflight_poll_interval_seconds > 5.0:
             raise ValueError(
                 f"DISTRIBUTED_SINGLEFLIGHT_POLL_INTERVAL_SECONDS must be in (0.0, 5.0], got {self.distributed_singleflight_poll_interval_seconds}."
+            )
+        if (
+            self.distributed_singleflight_poll_max_interval_seconds <= 0.0
+            or self.distributed_singleflight_poll_max_interval_seconds > 10.0
+            or self.distributed_singleflight_poll_max_interval_seconds < self.distributed_singleflight_poll_interval_seconds
+        ):
+            raise ValueError(
+                "DISTRIBUTED_SINGLEFLIGHT_POLL_MAX_INTERVAL_SECONDS must be in (0.0, 10.0] and >= DISTRIBUTED_SINGLEFLIGHT_POLL_INTERVAL_SECONDS."
+            )
+        if self.distributed_singleflight_query_timeout_seconds <= 0.0 or self.distributed_singleflight_query_timeout_seconds > 30.0:
+            raise ValueError(
+                f"DISTRIBUTED_SINGLEFLIGHT_QUERY_TIMEOUT_SECONDS must be in (0.0, 30.0], got {self.distributed_singleflight_query_timeout_seconds}."
+            )
+        if self.distributed_singleflight_cleanup_interval_seconds < 1.0 or self.distributed_singleflight_cleanup_interval_seconds > 86400.0:
+            raise ValueError(
+                f"DISTRIBUTED_SINGLEFLIGHT_CLEANUP_INTERVAL_SECONDS must be in [1.0, 86400.0], got {self.distributed_singleflight_cleanup_interval_seconds}."
+            )
+        if self.distributed_singleflight_pending_grace_seconds < 5.0 or self.distributed_singleflight_pending_grace_seconds > 86400.0:
+            raise ValueError(
+                f"DISTRIBUTED_SINGLEFLIGHT_PENDING_GRACE_SECONDS must be in [5.0, 86400.0], got {self.distributed_singleflight_pending_grace_seconds}."
             )
         if self.distributed_singleflight_cleanup_batch_size < 1 or self.distributed_singleflight_cleanup_batch_size > 10000:
             raise ValueError(

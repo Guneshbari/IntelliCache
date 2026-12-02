@@ -37,6 +37,7 @@ from .errors import (
 from .distributed_singleflight import (
     DistributedLease,
     PostgresDistributedSingleFlight,
+    classify_coordination_error,
     compute_distributed_coordination_key,
 )
 from .fingerprinting import derive_variant_exact_fingerprint, generate_fingerprint
@@ -376,12 +377,105 @@ class IntelliCacheCore:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._get_collector().record_distributed_singleflight_coordination_error(ns)
+            self._get_collector().record_distributed_singleflight_coordination_error(
+                ns,
+                category=classify_coordination_error(exc),
+            )
             logger.warning(
                 "Distributed SingleFlight complete_failure failed for ns='%s': %s",
                 ns,
                 type(exc).__name__,
             )
+
+    async def _resolve_exact_follower_hit(
+        self,
+        *,
+        request: GenerationRequest,
+        fingerprint: str,
+        exact_storage_key: Optional[str],
+        ns: str,
+        req_vis: str,
+        req_own: Optional[str],
+        allow_shared: bool,
+        can_use_exact_cache: bool,
+        scope: ScopeResolution,
+        start_time: float,
+        collector: RuntimeMetricsCollector,
+        flight_key: Any,
+        shared_future: Any,
+        miss_action: str,
+    ) -> tuple[str, Optional[GenerationResult]]:
+        """Resolves a follower exact-cache lookup with full privacy/scope verification."""
+        if not can_use_exact_cache or not exact_storage_key:
+            self._record_exact_scope_rejection(collector, ns, request, scope)
+            return "fallback_direct", None
+
+        cached_entry = await self._safe_exact_lookup(
+            fingerprint=fingerprint,
+            exact_storage_key=exact_storage_key,
+            namespace=ns,
+            req_vis=req_vis,
+            entry_owner=scope.effective_owner,
+            allow_shared=allow_shared,
+            stream=False,
+        )
+        if cached_entry is None:
+            return miss_action, None
+
+        entry_vis = getattr(cached_entry, "visibility", CACHE_VISIBILITY_UNKNOWN)
+        entry_owner_id = getattr(cached_entry, "owner_principal_id", None)
+        follower_scope_ok = bool(
+            can_use_exact_cache
+            and matches_cache_scope(
+                entry_vis,
+                entry_owner_id,
+                req_vis,
+                req_own,
+                allow_shared,
+            )
+        )
+        if not follower_scope_ok:
+            self._record_exact_scope_rejection(collector, ns, request, scope)
+            return "fallback_direct", None
+
+        total_latency_ms = (time.perf_counter() - start_time) * 1000.0
+        p_tok = getattr(cached_entry.usage, "prompt_tokens", 0) or 0
+        c_tok = getattr(cached_entry.usage, "completion_tokens", 0) or 0
+        t_tok = getattr(cached_entry.usage, "total_tokens", 0) or 0
+
+        collector.record_distributed_singleflight_coalesced_success(
+            ns,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            total_tokens=t_tok,
+        )
+        collector.record_latency(ns, "total_request_latency_ms", total_latency_ms)
+
+        cached_entry_for_local = CacheEntry(
+            response=cached_entry.response,
+            model=cached_entry.model,
+            usage=cached_entry.usage,
+            latency_ms=cached_entry.latency_ms,
+            provider=cached_entry.provider,
+            visibility=entry_vis,
+            owner_principal_id=entry_owner_id,
+            metadata={"cache_type": "exact"},
+        )
+        cached_entry_for_local.hit_count = cached_entry.hit_count
+        await self.single_flight.complete_success(
+            flight_key, cached_entry_for_local, expected_future=shared_future, release=True
+        )
+        return "resolved", GenerationResult(
+            text=cached_entry.response,
+            model=cached_entry.model,
+            usage=cached_entry.usage,
+            latency_ms=round(total_latency_ms, 2),
+            cached=True,
+            cache_hit_count=cached_entry.hit_count,
+            fingerprint=fingerprint,
+            metadata=request.metadata,
+            cache_type="exact",
+        )
 
     async def _resolve_distributed_follower_outcome(
         self,
@@ -414,75 +508,41 @@ class IntelliCacheCore:
           - `"fallback_direct"`: timeout/error/scope rejection; fail safe to independent generation
         """
         if outcome_status == "completed" and outcome_type == "exact":
-            if not can_use_exact_cache or not exact_storage_key:
-                self._record_exact_scope_rejection(collector, ns, request, scope)
-                return "fallback_direct", None
-
-            cached_entry = await self._safe_exact_lookup(
+            return await self._resolve_exact_follower_hit(
+                request=request,
                 fingerprint=fingerprint,
                 exact_storage_key=exact_storage_key,
-                namespace=ns,
+                ns=ns,
                 req_vis=req_vis,
-                entry_owner=entry_owner,
+                req_own=req_own,
                 allow_shared=allow_shared,
-                stream=False,
+                can_use_exact_cache=can_use_exact_cache,
+                scope=scope,
+                start_time=start_time,
+                collector=collector,
+                flight_key=flight_key,
+                shared_future=shared_future,
+                miss_action="reclaim_stale_completed",
             )
-            if cached_entry is None:
-                return "reclaim_stale_completed", None
 
-            entry_vis = getattr(cached_entry, "visibility", CACHE_VISIBILITY_UNKNOWN)
-            entry_owner_id = getattr(cached_entry, "owner_principal_id", None)
-            follower_scope_ok = bool(
-                can_use_exact_cache
-                and matches_cache_scope(
-                    entry_vis,
-                    entry_owner_id,
-                    req_vis,
-                    req_own,
-                    allow_shared,
-                )
-            )
-            if not follower_scope_ok:
-                self._record_exact_scope_rejection(collector, ns, request, scope)
-                return "fallback_direct", None
-
-            total_latency_ms = (time.perf_counter() - start_time) * 1000.0
-            p_tok = getattr(cached_entry.usage, "prompt_tokens", 0) or 0
-            c_tok = getattr(cached_entry.usage, "completion_tokens", 0) or 0
-            t_tok = getattr(cached_entry.usage, "total_tokens", 0) or 0
-
-            collector.record_distributed_singleflight_coalesced_success(
-                ns,
-                prompt_tokens=p_tok,
-                completion_tokens=c_tok,
-                total_tokens=t_tok,
-            )
-            collector.record_latency(ns, "total_request_latency_ms", total_latency_ms)
-
-            cached_entry_for_local = CacheEntry(
-                response=cached_entry.response,
-                model=cached_entry.model,
-                usage=cached_entry.usage,
-                latency_ms=cached_entry.latency_ms,
-                provider=cached_entry.provider,
-                visibility=entry_vis,
-                owner_principal_id=entry_owner_id,
-                metadata={"cache_type": "exact"},
-            )
-            cached_entry_for_local.hit_count = cached_entry.hit_count
-            await self.single_flight.complete_success(
-                flight_key, cached_entry_for_local, expected_future=shared_future, release=True
-            )
-            return "resolved", GenerationResult(
-                text=cached_entry.response,
-                model=cached_entry.model,
-                usage=cached_entry.usage,
-                latency_ms=round(total_latency_ms, 2),
-                cached=True,
-                cache_hit_count=cached_entry.hit_count,
+        if outcome_status == "timeout":
+            # Bounded single exact-cache re-entry on timeout in case the leader committed
+            # right at the deadline; never claims leadership or creates a false hit on miss.
+            return await self._resolve_exact_follower_hit(
+                request=request,
                 fingerprint=fingerprint,
-                metadata=request.metadata,
-                cache_type="exact",
+                exact_storage_key=exact_storage_key,
+                ns=ns,
+                req_vis=req_vis,
+                req_own=req_own,
+                allow_shared=allow_shared,
+                can_use_exact_cache=can_use_exact_cache,
+                scope=scope,
+                start_time=start_time,
+                collector=collector,
+                flight_key=flight_key,
+                shared_future=shared_future,
+                miss_action="fallback_direct",
             )
 
         if outcome_status == "completed" and outcome_type == "semantic":
@@ -573,6 +633,9 @@ class IntelliCacheCore:
                 cache_type="semantic",
             )
 
+        if outcome_status == "completed":
+            collector.record_distributed_singleflight_coordination_error(ns, category="query")
+            return "fallback_direct", None
         if outcome_status in ("failed", "expired"):
             return "retry_claim", None
         return "fallback_direct", None
@@ -619,9 +682,11 @@ class IntelliCacheCore:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                collector.record_distributed_singleflight_coordination_error(ns)
+                cat = classify_coordination_error(exc)
+                collector.record_distributed_singleflight_coordination_error(ns, category=cat)
                 logger.warning(
-                    "Distributed SingleFlight claim error for ns='%s' (failing open to local execution): %s",
+                    "Distributed SingleFlight claim error (%s) for ns='%s' (failing open to uncoordinated generation): %s",
+                    cat,
                     ns,
                     type(exc).__name__,
                 )
@@ -643,7 +708,7 @@ class IntelliCacheCore:
                 outcome_status = snap.status
                 outcome_type = None
                 snap_updated_at = snap.updated_at
-            else:
+            elif snap.status == "pending":
                 collector.record_distributed_singleflight_follower_join(ns)
                 wait_result = await self.dist_single_flight.wait_for_outcome(
                     coordination_key=dsf_key,
@@ -653,6 +718,9 @@ class IntelliCacheCore:
                 outcome_status = wait_result.status
                 outcome_type = wait_result.outcome_type
                 snap_updated_at = wait_result.snapshot.updated_at if wait_result.snapshot else None
+            else:
+                collector.record_distributed_singleflight_coordination_error(ns, category="query")
+                return "fallback_direct", None, None
 
             action, resolved_res = await self._resolve_distributed_follower_outcome(
                 outcome_status=outcome_status,
@@ -717,7 +785,8 @@ class IntelliCacheCore:
         dist_finalized = False
         skip_semantic_indexing = False
         cancelled = False
-        has_dist_lease = self.dist_single_flight is not None and dist_lease is not None
+        has_dist_coordinator = self.dist_single_flight is not None
+        has_dist_lease = has_dist_coordinator and dist_lease is not None
         use_atomic_pg = bool(
             has_dist_lease
             and not dist_lease_lost
@@ -726,7 +795,16 @@ class IntelliCacheCore:
         )
 
         try:
-            if has_dist_lease and dist_lease_lost:
+            if has_dist_coordinator and dist_lease is None:
+                # Fail-open preserves upstream availability ONLY; unowned fallbacks must never
+                # write into shared exact cache or admit into semantic storage.
+                dist_finalized = True
+                skip_semantic_indexing = True
+                logger.info(
+                    "Skipping shared exact-cache write and semantic indexing for ns='%s' (no active distributed lease).",
+                    ns,
+                )
+            elif has_dist_lease and dist_lease_lost:
                 dist_finalized = True
                 skip_semantic_indexing = True
             elif use_atomic_pg:
@@ -763,7 +841,10 @@ class IntelliCacheCore:
             collector.record_latency(ns, "exact_cache_write_latency_ms", write_latency_ms)
             collector.record_cache_write_failure(ns)
             if use_atomic_pg:
-                collector.record_distributed_singleflight_coordination_error(ns)
+                collector.record_distributed_singleflight_coordination_error(
+                    ns,
+                    category=classify_coordination_error(write_err),
+                )
                 skip_semantic_indexing = True
             logger.warning(
                 "Exact cache write failed for namespace='%s': %s",
@@ -779,7 +860,10 @@ class IntelliCacheCore:
                     except asyncio.CancelledError:
                         raise
                     except Exception as dsf_err:
-                        collector.record_distributed_singleflight_coordination_error(ns)
+                        collector.record_distributed_singleflight_coordination_error(
+                            ns,
+                            category=classify_coordination_error(dsf_err),
+                        )
                         logger.warning(
                             "Distributed SingleFlight complete_success(exact) failed for ns='%s': %s",
                             ns,
@@ -1124,7 +1208,9 @@ class IntelliCacheCore:
                     return dsf_resolved
                 if dsf_mode == "fallback_direct_no_semantic":
                     skip_semantic_lookup = True
-                if dist_lease is not None:
+                if dist_lease is None:
+                    collector.record_distributed_singleflight_uncoordinated_fallback(ns)
+                else:
                     renewal_task, lease_lost_event = await self.dist_single_flight.start_lease_renewal_task(
                         dist_lease
                     )
@@ -1208,7 +1294,10 @@ class IntelliCacheCore:
                                 except asyncio.CancelledError:
                                     raise
                                 except Exception as dsf_sem_err:
-                                    collector.record_distributed_singleflight_coordination_error(ns)
+                                    collector.record_distributed_singleflight_coordination_error(
+                                        ns,
+                                        category=classify_coordination_error(dsf_sem_err),
+                                    )
                                     logger.warning(
                                         "Distributed SingleFlight complete_success(semantic) failed for ns='%s': %s",
                                         ns,
