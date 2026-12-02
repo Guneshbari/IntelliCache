@@ -95,6 +95,7 @@ _CONNECTION_ERROR_CLASS_NAMES = frozenset(
         "InterfaceError",
         "TooManyConnectionsError",
         "ConnectionDoesNotExistError",
+        "ExactCacheAcquireTimeoutError",
     }
 )
 
@@ -104,11 +105,15 @@ def classify_coordination_error(exc: BaseException, *, during_acquire: bool = Fa
     Classifies a PostgreSQL coordination failure as `'connection'` or `'query'`
     so telemetry distinguishes pool/network outages from SQL/state errors.
     """
-    if isinstance(exc, (_AcquireTimeoutError, ConnectionError, OSError)):
+    if isinstance(exc, (_AcquireTimeoutError, ConnectionError)):
         return "connection"
     if any(cls.__name__ in _CONNECTION_ERROR_CLASS_NAMES for cls in type(exc).__mro__):
         return "connection"
-    if during_acquire and isinstance(exc, asyncio.TimeoutError):
+    # Note: Python's TimeoutError subclasses OSError (PEP 3151); check TimeoutError
+    # BEFORE OSError so SQL/read timeouts classify as 'query' unless during_acquire=True.
+    if isinstance(exc, asyncio.TimeoutError):
+        return "connection" if during_acquire else "query"
+    if isinstance(exc, OSError):
         return "connection"
     return "query"
 

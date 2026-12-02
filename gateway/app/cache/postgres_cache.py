@@ -3,15 +3,24 @@ PostgreSQL-backed centralized exact cache implementation using asyncpg.
 Supports multi-client sharing, namespace isolation, bounded capacity, and LRU eviction.
 """
 
+import asyncio
+import contextlib
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
-from typing import Any, Dict, Optional
+import time
+from typing import Any, AsyncIterator, Dict, Optional
 
 import asyncpg
 
-from .interfaces import BaseCache, CacheEntry, CacheStats
+from .interfaces import (
+    BaseCache,
+    CacheEntry,
+    CacheStats,
+    ExactCacheAcquireTimeoutError,
+    get_exact_read_deadline,
+)
 from ..core.contracts import UsageMetrics
 from ..privacy import (
     CACHE_VISIBILITY_PRIVATE,
@@ -84,6 +93,37 @@ class PostgresCache(BaseCache):
             )
         return "", [], True
 
+    @contextlib.asynccontextmanager
+    async def _acquire_conn(self, deadline: Optional[float]) -> AsyncIterator[Any]:
+        """Acquires a pooled PostgreSQL connection bounded by monotonic `deadline`."""
+        acq = self.pool.acquire()
+        entered = False
+        try:
+            if deadline is not None:
+                rem = deadline - time.perf_counter()
+                if rem <= 0:
+                    raise ExactCacheAcquireTimeoutError(
+                        "Exact-cache read deadline exhausted before acquiring connection."
+                    )
+                try:
+                    conn = await asyncio.wait_for(acq.__aenter__(), timeout=rem)
+                except asyncio.TimeoutError as exc:
+                    raise ExactCacheAcquireTimeoutError(
+                        "Timed out acquiring PostgreSQL connection for exact-cache read."
+                    ) from exc
+            else:
+                conn = await acq.__aenter__()
+            entered = True
+            yield conn
+        except BaseException as exc:
+            if entered:
+                with contextlib.suppress(Exception):
+                    await acq.__aexit__(type(exc), exc, exc.__traceback__)
+            raise
+        else:
+            if entered:
+                await acq.__aexit__(None, None, None)
+
     async def get(
         self,
         key: str,
@@ -109,8 +149,18 @@ class PostgresCache(BaseCache):
             FROM cache_entries
             WHERE cache_namespace = $1 AND fingerprint = $2{scope_sql}
         """
-        async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(query, ns, key, *scope_params)
+        deadline = get_exact_read_deadline()
+
+        def _remaining_timeout() -> Optional[float]:
+            if deadline is None:
+                return None
+            rem = deadline - time.perf_counter()
+            if rem <= 0:
+                raise asyncio.TimeoutError("Exact-cache read deadline exhausted.")
+            return rem
+
+        async with self._acquire_conn(deadline) as conn:
+            row = await conn.fetchrow(query, ns, key, *scope_params, timeout=_remaining_timeout())
             if not row:
                 return None
 
@@ -120,7 +170,11 @@ class PostgresCache(BaseCache):
                 if expires_at.tzinfo is None:
                     expires_at = expires_at.replace(tzinfo=timezone.utc)
                 if expires_at <= now:
-                    await conn.execute("DELETE FROM cache_entries WHERE id = $1", row["id"])
+                    await conn.execute(
+                        "DELETE FROM cache_entries WHERE id = $1",
+                        row["id"],
+                        timeout=_remaining_timeout(),
+                    )
                     return None
 
             if not matches_cache_scope(
@@ -139,6 +193,7 @@ class PostgresCache(BaseCache):
                 WHERE id = $1
                 """,
                 row["id"],
+                timeout=_remaining_timeout(),
             )
 
         self._hits += 1

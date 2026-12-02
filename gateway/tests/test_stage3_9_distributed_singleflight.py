@@ -2016,6 +2016,326 @@ class TestStage39DistributedSingleFlightPostgres(unittest.IsolatedAsyncioTestCas
         self.assertIn("DSF43_FALLBACK-1", res_s.text)
         _ = dsf_s
 
+    async def test_dsf44_reentry_pool_acquire_hang_is_bounded_and_leaks_no_connections(self) -> None:
+        """
+        Stage 3.9.2.1 (DSF-44):
+        Real PostgreSQL pool exhaustion during timeout-triggered exact-cache re-entry:
+        - Bounds pool acquisition cleanly (`ExactCacheAcquireTimeoutError`) without blocking beyond timeout.
+        - Continues to upstream generation, skips shared cache & semantic admission, and releases local followers.
+        - Leaves zero leaked PostgreSQL connections and cleans up local SingleFlight on caller cancellation.
+        """
+        collector = RuntimeMetricsCollector()
+        shared_vstore = InMemoryVectorStore(dimensions=8, default_model="stub-model")
+        ctrl_store = PostgresRuntimeControlStore(self.pool_w1)
+        await ctrl_store.ensure_initialized(initial_enabled=True, updated_by="test")
+
+        long_cfg = DistributedSingleFlightConfig(
+            lease_seconds=20.0,
+            renewal_interval_seconds=5.0,
+            follower_wait_timeout_seconds=10.0,
+            poll_interval_seconds=0.02,
+        )
+        short_cfg = DistributedSingleFlightConfig(
+            lease_seconds=20.0,
+            renewal_interval_seconds=5.0,
+            follower_wait_timeout_seconds=0.15,
+            query_timeout_seconds=0.15,
+            poll_interval_seconds=0.02,
+            poll_max_interval_seconds=0.04,
+        )
+        core1, _c1, _d1, _, _ = self._make_worker(self.pool_w1, collector=collector, config=long_cfg)
+
+        # Dedicated 1-connection pool for Worker 2's PostgresCache to simulate real pool exhaustion
+        tight_cache_pool = await asyncpg.create_pool(dsn=_TEST_DB_URL, min_size=1, max_size=1)
+        try:
+            cache2_tight = PostgresCache(pool=tight_cache_pool, max_entries=500, ttl_seconds=3600)
+            dsf2 = PostgresDistributedSingleFlight(pool=self.pool_w2, config=short_cfg, metrics_collector=collector)
+            ctrl2 = SemanticServingController(initial_enabled=False, shared_store=ctrl_store, metrics_collector=collector)
+            auth2 = EvidenceAuthority(secret_key=_EVIDENCE_SECRET)
+            sem2 = SemanticCacheService(
+                embedding_provider=_StubEmbedder(),
+                vector_store=shared_vstore,
+                policy=SemanticCachePolicy(
+                    min_similarity=0.92,
+                    min_margin=0.03,
+                    top_k=5,
+                    configured_model="stub-model",
+                    evidence_authority=auth2,
+                ),
+                metrics_collector=collector,
+                evidence_authority=auth2,
+            )
+            core2 = IntelliCacheCore(
+                cache=cache2_tight,
+                single_flight=SingleFlightCoordinator(),
+                dist_single_flight=dsf2,
+                cache_enabled=True,
+                semantic_cache=sem2,
+                metrics_collector=collector,
+                semantic_serving_controller=ctrl2,
+                semantic_cache_startup_enabled=True,
+            )
+
+            started = asyncio.Event()
+            release_leader = asyncio.Event()
+            prov1 = _ControlledProvider("LEAD_HOLD_44", started_event=started, release_event=release_leader)
+            prov2 = _ControlledProvider("POOL_EXHAUST_FALLBACK_44", delay_seconds=0.08)
+            req = GenerationRequest(
+                model="stub-model",
+                messages=[ChatMessage(role="user", content="How to configure python asyncpg pool exhaustion?")],
+                temperature=0.0,
+                max_tokens=64,
+                namespace="ns_dsf44",
+                visibility="tenant_shared",
+            )
+
+            t1 = asyncio.create_task(core1.execute_query(req, prov1))
+            await asyncio.wait_for(started.wait(), timeout=3.0)
+
+            wait_entered = asyncio.Event()
+            orig_wait = dsf2.wait_for_outcome
+
+            async def _signal_wait(*, coordination_key, namespace, expected_fencing_token=None):
+                wait_entered.set()
+                return await orig_wait(
+                    coordination_key=coordination_key,
+                    namespace=namespace,
+                    expected_fencing_token=expected_fencing_token,
+                )
+
+            with patch.object(dsf2, "wait_for_outcome", side_effect=_signal_wait):
+                t2_main = asyncio.create_task(core2.execute_query(req, prov2))
+                await asyncio.wait_for(wait_entered.wait(), timeout=3.0)
+                # Local same-worker follower finishes Step 1 and coalesces onto core2's SingleFlightCoordinator
+                t2_local = asyncio.create_task(core2.execute_query(req, prov2))
+                await asyncio.sleep(0.03)
+                # Hold the ONLY connection in tight_cache_pool so re-entry pool.acquire() hangs
+                held_conn = await tight_cache_pool.acquire()
+                t0 = asyncio.get_running_loop().time()
+                try:
+                    res2_main, res2_local = await asyncio.gather(t2_main, t2_local)
+                finally:
+                    await tight_cache_pool.release(held_conn)
+                elapsed = asyncio.get_running_loop().time() - t0
+
+            self.assertLess(elapsed, 1.0)
+            self.assertFalse(res2_main.cached)
+            self.assertEqual(res2_main.cache_type, "none")
+            self.assertIn("POOL_EXHAUST_FALLBACK_44-1", res2_main.text)
+            self.assertIn("POOL_EXHAUST_FALLBACK_44-1", res2_local.text)
+            self.assertEqual(len(prov2.calls), 1)
+            self.assertEqual(core2.single_flight.in_flight_count(), 0)
+
+            # Confirm zero shared cache write and zero semantic admission from uncoordinated fallback
+            async with self.pool_w1.acquire() as conn:
+                self.assertEqual(
+                    await conn.fetchval("SELECT COUNT(*) FROM cache_entries WHERE cache_namespace = 'ns_dsf44'"),
+                    0,
+                )
+            self.assertEqual(await shared_vstore.get_record_count(namespace="ns_dsf44"), 0)
+
+            snap = collector.get_namespace_snapshot("ns_dsf44")
+            self.assertEqual(snap.distributed_singleflight.follower_timeouts, 1)
+            self.assertEqual(snap.distributed_singleflight.coordination_connection_failures, 1)
+            self.assertEqual(snap.distributed_singleflight.uncoordinated_fallbacks, 1)
+
+            # Verify caller cancellation during hanging exact re-entry leaks no connection & fails local follower cleanly
+            held_conn2 = await tight_cache_pool.acquire()
+            try:
+                async def _cancel_during_reentry() -> None:
+                    req_cancel = GenerationRequest(
+                        model="stub-model",
+                        messages=[ChatMessage(role="user", content="Cancel during pool hang")],
+                        temperature=0.0,
+                        max_tokens=64,
+                        namespace="ns_dsf44_cancel",
+                        visibility="tenant_shared",
+                    )
+                    # Trigger _resolve_exact_follower_hit via timeout with 1s re-entry budget and cancel mid-acquire
+                    from app.cache.interfaces import exact_read_timeout
+
+                    with exact_read_timeout(2.0):
+                        await cache2_tight.get(
+                            "missing_k",
+                            namespace="ns_dsf44_cancel",
+                            visibility="tenant_shared",
+                            principal_id=None,
+                            allow_shared_reads=False,
+                        )
+
+                t_c = asyncio.create_task(_cancel_during_reentry())
+                await asyncio.sleep(0.05)
+                t_c.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await t_c
+            finally:
+                await tight_cache_pool.release(held_conn2)
+
+            # Pool must still be completely healthy with idle connection available
+            self.assertEqual(tight_cache_pool.get_idle_size(), 1)
+            async with tight_cache_pool.acquire() as verify_conn:
+                self.assertEqual(await verify_conn.fetchval("SELECT 1"), 1)
+
+            release_leader.set()
+            await asyncio.wait_for(t1, timeout=3.0)
+        finally:
+            await tight_cache_pool.close()
+
+    async def test_dsf45_reentry_query_hang_is_bounded_and_releases_local_followers(self) -> None:
+        """
+        Stage 3.9.2.1 (DSF-45):
+        Slow/hung PostgreSQL query during timeout-triggered exact-cache re-entry:
+        - Bounds query execution within `reentry_timeout` instead of hanging indefinitely.
+        - Does not convert timeout into a cache hit; dispatches upstream once.
+        - Releases local SingleFlight followers cleanly and skips shared cache & semantic admission.
+        - Preserves clean local SingleFlight resolution if caller cancels mid-re-entry.
+        """
+        collector = RuntimeMetricsCollector()
+        shared_vstore = InMemoryVectorStore(dimensions=8, default_model="stub-model")
+        ctrl_store = PostgresRuntimeControlStore(self.pool_w1)
+        await ctrl_store.ensure_initialized(initial_enabled=True, updated_by="test")
+
+        long_cfg = DistributedSingleFlightConfig(
+            lease_seconds=20.0,
+            renewal_interval_seconds=5.0,
+            follower_wait_timeout_seconds=10.0,
+            poll_interval_seconds=0.02,
+        )
+        short_cfg = DistributedSingleFlightConfig(
+            lease_seconds=20.0,
+            renewal_interval_seconds=5.0,
+            follower_wait_timeout_seconds=0.15,
+            query_timeout_seconds=0.15,
+            poll_interval_seconds=0.02,
+            poll_max_interval_seconds=0.04,
+        )
+        core1, _c1, _d1, _, _ = self._make_worker(self.pool_w1, collector=collector, config=long_cfg)
+        core2, cache2, dsf2, _, _ = self._make_worker(
+            self.pool_w2,
+            collector=collector,
+            config=short_cfg,
+            shared_vstore=shared_vstore,
+            semantic_enabled=True,
+            control_store=ctrl_store,
+        )
+
+        started = asyncio.Event()
+        release_leader = asyncio.Event()
+        prov1 = _ControlledProvider("LEAD_HOLD_45", started_event=started, release_event=release_leader)
+        prov2 = _ControlledProvider("QUERY_HANG_FALLBACK_45", delay_seconds=0.08)
+        req = GenerationRequest(
+            model="stub-model",
+            messages=[ChatMessage(role="user", content="How to bound exact cache SQL query timeout?")],
+            temperature=0.0,
+            max_tokens=64,
+            namespace="ns_dsf45",
+            visibility="tenant_shared",
+        )
+
+        t1 = asyncio.create_task(core1.execute_query(req, prov1))
+        await asyncio.wait_for(started.wait(), timeout=3.0)
+
+        # Let Step 1 cache lookups pass normally for both main & local follower, then hang timeout re-entry
+        orig_get = cache2.get
+        reentry_started = asyncio.Event()
+        wait_entered = asyncio.Event()
+        orig_wait = dsf2.wait_for_outcome
+
+        async def _signal_wait_45(*, coordination_key, namespace, expected_fencing_token=None):
+            wait_entered.set()
+            return await orig_wait(
+                coordination_key=coordination_key,
+                namespace=namespace,
+                expected_fencing_token=expected_fencing_token,
+            )
+
+        async def _hang_on_reentry(*args, **kwargs):
+            from app.cache.interfaces import get_exact_read_deadline
+
+            if get_exact_read_deadline() is None:
+                return await orig_get(*args, **kwargs)
+            reentry_started.set()
+            await asyncio.sleep(5.0)
+            return None
+
+        t0 = asyncio.get_running_loop().time()
+        with (
+            patch.object(dsf2, "wait_for_outcome", side_effect=_signal_wait_45),
+            patch.object(cache2, "get", side_effect=_hang_on_reentry),
+        ):
+            t2_main = asyncio.create_task(core2.execute_query(req, prov2))
+            await asyncio.wait_for(wait_entered.wait(), timeout=3.0)
+            t2_local = asyncio.create_task(core2.execute_query(req, prov2))
+            res2_main, res2_local = await asyncio.gather(t2_main, t2_local)
+        elapsed = asyncio.get_running_loop().time() - t0
+
+        self.assertTrue(reentry_started.is_set())
+        self.assertLess(elapsed, 1.0)
+        self.assertFalse(res2_main.cached)
+        self.assertEqual(res2_main.cache_type, "none")
+        self.assertIn("QUERY_HANG_FALLBACK_45-1", res2_main.text)
+        self.assertIn("QUERY_HANG_FALLBACK_45-1", res2_local.text)
+        self.assertEqual(len(prov2.calls), 1)
+        self.assertEqual(core2.single_flight.in_flight_count(), 0)
+
+        async with self.pool_w1.acquire() as conn:
+            self.assertEqual(
+                await conn.fetchval("SELECT COUNT(*) FROM cache_entries WHERE cache_namespace = 'ns_dsf45'"),
+                0,
+            )
+        self.assertEqual(await shared_vstore.get_record_count(namespace="ns_dsf45"), 0)
+
+        snap = collector.get_namespace_snapshot("ns_dsf45")
+        self.assertEqual(snap.distributed_singleflight.follower_timeouts, 1)
+        self.assertEqual(snap.distributed_singleflight.coordination_query_failures, 1)
+        self.assertEqual(snap.distributed_singleflight.uncoordinated_fallbacks, 1)
+
+        # Verify cancelling core2 mid-re-entry cleanly resolves local SingleFlight followers (no hung futures)
+        reentry_cancel_started = asyncio.Event()
+
+        async def _hang_until_cancelled(*args, **kwargs):
+            from app.cache.interfaces import get_exact_read_deadline
+
+            if get_exact_read_deadline() is None:
+                return None
+            reentry_cancel_started.set()
+            await asyncio.sleep(5.0)
+            return None
+
+        req_cancel = GenerationRequest(
+            model="stub-model",
+            messages=[ChatMessage(role="user", content="Cancel mid re-entry local follower check")],
+            temperature=0.0,
+            max_tokens=64,
+            namespace="ns_dsf45_c",
+            visibility="tenant_shared",
+        )
+        # Seed pending lease via core1
+        started_c = asyncio.Event()
+        release_c = asyncio.Event()
+        prov1_c = _ControlledProvider("LEAD_C", started_event=started_c, release_event=release_c)
+        t1_c = asyncio.create_task(core1.execute_query(req_cancel, prov1_c))
+        await asyncio.wait_for(started_c.wait(), timeout=3.0)
+
+        with patch.object(cache2, "get", side_effect=_hang_until_cancelled):
+            t2_c = asyncio.create_task(core2.execute_query(req_cancel, prov2))
+            await asyncio.wait_for(reentry_cancel_started.wait(), timeout=3.0)
+            t2_local_c = asyncio.create_task(core2.execute_query(req_cancel, prov2))
+            await asyncio.sleep(0.02)
+            t2_c.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await t2_c
+            # Local follower MUST NOT hang with an unresolved future
+            from app.core.errors import SingleFlightLeaderCancelledError
+
+            with self.assertRaises((asyncio.CancelledError, SingleFlightLeaderCancelledError)):
+                await asyncio.wait_for(t2_local_c, timeout=1.0)
+
+        self.assertEqual(core2.single_flight.in_flight_count(), 0)
+        release_leader.set()
+        release_c.set()
+        await asyncio.gather(t1, t1_c)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,8 +4,11 @@ Provides an asynchronous storage contract suitable for in-memory and PostgreSQL 
 """
 
 from abc import ABC, abstractmethod
+import asyncio
+import contextlib
+import contextvars
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
 from pydantic import BaseModel
 
 from ..privacy import (
@@ -16,6 +19,32 @@ from ..privacy import (
     normalize_cache_visibility,
     normalize_principal_id,
 )
+
+_EXACT_READ_DEADLINE_CV: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "intellicache_exact_read_deadline", default=None
+)
+
+
+class ExactCacheAcquireTimeoutError(ConnectionError, asyncio.TimeoutError):
+    """Raised when exact-cache pool acquisition exceeds its bounded deadline."""
+
+
+@contextlib.contextmanager
+def exact_read_timeout(timeout_seconds: Optional[float]) -> Iterator[None]:
+    """Bounds exact-cache pool acquisition and SQL reads within the active async task."""
+    if timeout_seconds is None:
+        yield
+        return
+    token = _EXACT_READ_DEADLINE_CV.set(time.perf_counter() + max(0.01, float(timeout_seconds)))
+    try:
+        yield
+    finally:
+        _EXACT_READ_DEADLINE_CV.reset(token)
+
+
+def get_exact_read_deadline() -> Optional[float]:
+    """Returns the monotonic deadline for the active exact-cache read, if bounded."""
+    return _EXACT_READ_DEADLINE_CV.get()
 
 
 class CacheEntry:

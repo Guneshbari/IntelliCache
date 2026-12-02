@@ -42,7 +42,7 @@ from .distributed_singleflight import (
 )
 from .fingerprinting import derive_variant_exact_fingerprint, generate_fingerprint
 from .singleflight import SingleFlightCoordinator
-from ..cache.interfaces import BaseCache, CacheEntry
+from ..cache.interfaces import BaseCache, CacheEntry, exact_read_timeout
 from ..metrics import RuntimeMetricsCollector, get_metrics_collector
 from ..providers.interfaces import LLMProvider
 from ..semantic_cache.control import (
@@ -98,9 +98,12 @@ class IntelliCacheCore:
         entry_owner: Optional[str],
         allow_shared: bool,
         stream: bool = False,
+        timeout_seconds: Optional[float] = None,
+        collector: Optional[RuntimeMetricsCollector] = None,
+        record_coordination_error: bool = False,
     ) -> Optional[CacheEntry]:
-        """Fails open on exact-cache read errors so DB/pool glitches fall back to upstream inference."""
-        try:
+        """Fails open on exact-cache read errors/timeouts so DB/pool glitches fall back to upstream inference."""
+        async def _run_lookup() -> Optional[CacheEntry]:
             cached_entry = await self.cache.get(
                 exact_storage_key,
                 namespace=namespace,
@@ -117,15 +120,29 @@ class IntelliCacheCore:
                     allow_shared_reads=False,
                 )
             return cached_entry
+
+        try:
+            if timeout_seconds is not None:
+                bounded = max(0.01, float(timeout_seconds))
+                with exact_read_timeout(bounded):
+                    # Outer wait_for (+50ms slack) acts as backstop for non-PostgreSQL backends,
+                    # letting PostgresCache's monotonic deadline classify acquire vs SQL timeouts cleanly.
+                    return await asyncio.wait_for(_run_lookup(), timeout=bounded + 0.05)
+            return await _run_lookup()
         except asyncio.CancelledError:
             raise
         except Exception as read_err:
+            if record_coordination_error and collector is not None:
+                collector.record_distributed_singleflight_coordination_error(
+                    namespace,
+                    category=classify_coordination_error(read_err),
+                )
             mode_label = "Streaming exact" if stream else "Exact"
             logger.warning(
                 "%s cache read failed for namespace='%s' (failing open to upstream): %s",
                 mode_label,
                 namespace,
-                sanitize_error_message(str(read_err)),
+                sanitize_error_message(str(read_err) or type(read_err).__name__),
             )
             return None
 
@@ -404,6 +421,7 @@ class IntelliCacheCore:
         flight_key: Any,
         shared_future: Any,
         miss_action: str,
+        reentry_timeout_seconds: Optional[float] = None,
     ) -> tuple[str, Optional[GenerationResult]]:
         """Resolves a follower exact-cache lookup with full privacy/scope verification."""
         if not can_use_exact_cache or not exact_storage_key:
@@ -418,6 +436,9 @@ class IntelliCacheCore:
             entry_owner=scope.effective_owner,
             allow_shared=allow_shared,
             stream=False,
+            timeout_seconds=reentry_timeout_seconds,
+            collector=collector,
+            record_coordination_error=reentry_timeout_seconds is not None,
         )
         if cached_entry is None:
             return miss_action, None
@@ -526,8 +547,16 @@ class IntelliCacheCore:
             )
 
         if outcome_status == "timeout":
-            # Bounded single exact-cache re-entry on timeout in case the leader committed
-            # right at the deadline; never claims leadership or creates a false hit on miss.
+            # Bounded single exact-cache re-entry on timeout (bounding pool acquire + SQL read)
+            # in case the leader committed right at the deadline; never claims leadership or
+            # creates a false hit on miss/timeout.
+            reentry_timeout = 2.0
+            if self.dist_single_flight is not None:
+                dsf_cfg = self.dist_single_flight.config
+                reentry_timeout = min(
+                    float(dsf_cfg.query_timeout_seconds),
+                    max(0.05, float(dsf_cfg.follower_wait_timeout_seconds)),
+                )
             return await self._resolve_exact_follower_hit(
                 request=request,
                 fingerprint=fingerprint,
@@ -543,6 +572,7 @@ class IntelliCacheCore:
                 flight_key=flight_key,
                 shared_future=shared_future,
                 miss_action="fallback_direct",
+                reentry_timeout_seconds=reentry_timeout,
             )
 
         if outcome_status == "completed" and outcome_type == "semantic":
