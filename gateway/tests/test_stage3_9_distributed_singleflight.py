@@ -5,7 +5,7 @@ Validates:
 - Offline unit contracts: configuration defaults/validators, coordination key determinism & privacy,
   migration DDL structure, and metrics snapshot contracts.
 - All 18 live PostgreSQL multi-worker acceptance scenarios (SF-01 through SF-18) plus Stage 3.9.1
-  atomic exact-cache persistence & fencing closure scenarios (DSF-19 through DSF-24) across
+  and 3.9.1.1 atomic exact-cache persistence & fencing closure scenarios (DSF-19 through DSF-26) across
   independent IntelliCacheCore workers with separate SingleFlightCoordinator and asyncpg pools.
 - HTTP observability endpoints (/cache/stats, /metrics/me, /admin/metrics) distinguishing local vs
   distributed coalescing counters and latencies.
@@ -1376,6 +1376,66 @@ class TestStage39DistributedSingleFlightPostgres(unittest.IsolatedAsyncioTestCas
         self.assertEqual(snap.distributed_singleflight.leader_claims, 1)
         self.assertEqual(snap.distributed_singleflight.coalesced_successes, 1)
         self.assertEqual(snap.distributed_singleflight.fencing_rejections, 0)
+        self.assertEqual(snap.request_and_cache.cache_write_failures, 0)
+
+    async def test_dsf26_lease_expires_while_set_on_connection_executes_rolls_back_transaction(self) -> None:
+        """
+        Stage 3.9.1.1 (DSF-26):
+        Lease is valid when the transaction begins and passes initial `FOR UPDATE` validation,
+        then expires in real wall-clock time while `set_on_connection()` is executing.
+        `clock_timestamp()` catches the mid-transaction expiry on lease completion, rolls back
+        the `cache_entries` insert, leaves the lease uncompleted, and records fencing rejection.
+        """
+        collector = RuntimeMetricsCollector()
+        short_cfg = DistributedSingleFlightConfig(
+            lease_seconds=0.25,
+            renewal_interval_seconds=0.20,
+            follower_wait_timeout_seconds=2.0,
+            poll_interval_seconds=0.02,
+        )
+        core1, cache1, _dsf1, _, _ = self._make_worker(self.pool_w1, collector=collector, config=short_cfg)
+        prov = _ControlledProvider("MID_TX_EXPIRE")
+        req = GenerationRequest(
+            model="llama-3.3-70b-versatile",
+            messages=[ChatMessage(role="user", content="Explain clock_timestamp vs NOW in PostgreSQL")],
+            temperature=0.0,
+            max_tokens=64,
+            namespace="ns_dsf26",
+            visibility="tenant_shared",
+        )
+
+        orig_set_on_conn = cache1.set_on_connection
+        in_tx_inserted_counts: list[int] = []
+
+        async def _slow_set_on_connection(conn, key, entry, namespace=None):
+            await orig_set_on_conn(conn, key, entry, namespace=namespace)
+            # Confirm the cache row exists inside the uncommitted transaction, then outlive the 0.25s lease.
+            in_tx_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM cache_entries WHERE cache_namespace = 'ns_dsf26'"
+            )
+            in_tx_inserted_counts.append(int(in_tx_count))
+            await asyncio.sleep(0.35)
+
+        with patch.object(cache1, "set_on_connection", side_effect=_slow_set_on_connection):
+            res = await core1.execute_query(req, prov)
+            self.assertIn("MID_TX_EXPIRE-1", res.text)
+
+        self.assertEqual(in_tx_inserted_counts, [1])
+
+        async with self.pool_w1.acquire() as conn:
+            cache_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM cache_entries WHERE cache_namespace = 'ns_dsf26'"
+            )
+            self.assertEqual(cache_count, 0)
+            lease_row = await conn.fetchrow(
+                "SELECT status, outcome_type FROM distributed_singleflight_leases WHERE cache_namespace = 'ns_dsf26'"
+            )
+            self.assertIsNotNone(lease_row)
+            self.assertEqual(lease_row["status"], "pending")
+            self.assertIsNone(lease_row["outcome_type"])
+
+        snap = collector.get_namespace_snapshot("ns_dsf26")
+        self.assertGreaterEqual(snap.distributed_singleflight.fencing_rejections, 1)
         self.assertEqual(snap.request_and_cache.cache_write_failures, 0)
 
 

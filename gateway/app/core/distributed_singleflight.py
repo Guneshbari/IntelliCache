@@ -56,23 +56,28 @@ _COMPLETE_LEASE_SQL = """
     SET status = 'completed',
         outcome_type = $4,
         failure_code = NULL,
-        lease_expires_at = NOW() + make_interval(secs => $5),
-        completed_at = NOW(),
-        updated_at = NOW()
+        lease_expires_at = clock_timestamp() + make_interval(secs => $5),
+        completed_at = clock_timestamp(),
+        updated_at = clock_timestamp()
     WHERE coordination_key = $1
       AND owner_token = $2
       AND fencing_token = $3
       AND status = 'pending'
-      AND lease_expires_at > NOW()
+      AND lease_expires_at > clock_timestamp()
     RETURNING fencing_token
 """
 
 _LOCK_AND_CHECK_LEASE_SQL = """
-    SELECT owner_token, fencing_token, status, (lease_expires_at > NOW()) AS is_unexpired
+    SELECT owner_token, fencing_token, status, (lease_expires_at > clock_timestamp()) AS is_unexpired
     FROM distributed_singleflight_leases
     WHERE coordination_key = $1
     FOR UPDATE
 """
+
+
+class _LeaseExpiredDuringFinalizationError(Exception):
+    """Internal rollback signal when wall-clock lease validity lapses mid-transaction."""
+
 
 _DEFAULT_QUERY_TIMEOUT_SECONDS = 2.0
 
@@ -392,7 +397,7 @@ class PostgresDistributedSingleFlight:
                       AND owner_token = $2
                       AND fencing_token = $3
                       AND status = 'pending'
-                      AND lease_expires_at > NOW()
+                      AND lease_expires_at > clock_timestamp()
                     RETURNING lease_expires_at
                     """,
                     lease.coordination_key,
@@ -527,47 +532,54 @@ class PostgresDistributedSingleFlight:
         retention = self._completion_retention_seconds()
         db_start = time.perf_counter()
         try:
-            async with self.pool.acquire() as conn:
-                async with conn.transaction():
-                    lease_row = await conn.fetchrow(
-                        _LOCK_AND_CHECK_LEASE_SQL,
-                        lease.coordination_key,
-                        timeout=self.config.query_timeout_seconds,
-                    )
-                    lease_valid = bool(
-                        lease_row is not None
-                        and str(lease_row["owner_token"]) == lease.owner_token
-                        and int(lease_row["fencing_token"]) == lease.fencing_token
-                        and str(lease_row["status"]) == "pending"
-                        and bool(lease_row["is_unexpired"])
-                    )
-                    if not lease_valid:
-                        self._collector().record_distributed_singleflight_fencing_rejection(
-                            lease.cache_namespace
+            try:
+                async with self.pool.acquire() as conn:
+                    async with conn.transaction():
+                        lease_row = await conn.fetchrow(
+                            _LOCK_AND_CHECK_LEASE_SQL,
+                            lease.coordination_key,
+                            timeout=self.config.query_timeout_seconds,
                         )
-                        return False
-
-                    await cache.set_on_connection(
-                        conn,
-                        exact_storage_key,
-                        entry,
-                        namespace=namespace,
-                    )
-
-                    completed_row = await conn.fetchrow(
-                        _COMPLETE_LEASE_SQL,
-                        lease.coordination_key,
-                        lease.owner_token,
-                        lease.fencing_token,
-                        "exact",
-                        float(retention),
-                        timeout=self.config.query_timeout_seconds,
-                    )
-                    if completed_row is None:
-                        # Defensive rollback: never commit cache write without lease completion.
-                        raise RuntimeError(
-                            "Distributed SingleFlight lease completion failed unexpectedly inside atomic transaction."
+                        lease_valid = bool(
+                            lease_row is not None
+                            and str(lease_row["owner_token"]) == lease.owner_token
+                            and int(lease_row["fencing_token"]) == lease.fencing_token
+                            and str(lease_row["status"]) == "pending"
+                            and bool(lease_row["is_unexpired"])
                         )
+                        if not lease_valid:
+                            self._collector().record_distributed_singleflight_fencing_rejection(
+                                lease.cache_namespace
+                            )
+                            return False
+
+                        await cache.set_on_connection(
+                            conn,
+                            exact_storage_key,
+                            entry,
+                            namespace=namespace,
+                        )
+
+                        completed_row = await conn.fetchrow(
+                            _COMPLETE_LEASE_SQL,
+                            lease.coordination_key,
+                            lease.owner_token,
+                            lease.fencing_token,
+                            "exact",
+                            float(retention),
+                            timeout=self.config.query_timeout_seconds,
+                        )
+                        if completed_row is None:
+                            # Force transaction rollback so cache_entries write is undone if
+                            # lease_expires_at lapsed past clock_timestamp() during set_on_connection().
+                            raise _LeaseExpiredDuringFinalizationError(
+                                "Distributed SingleFlight lease expired during atomic exact-cache finalization."
+                            )
+            except _LeaseExpiredDuringFinalizationError:
+                self._collector().record_distributed_singleflight_fencing_rejection(
+                    lease.cache_namespace
+                )
+                return False
 
             self._maybe_schedule_cleanup(lease.cache_namespace)
             return True
