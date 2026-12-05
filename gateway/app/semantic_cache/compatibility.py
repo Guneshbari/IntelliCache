@@ -1152,6 +1152,25 @@ class CompatibilityExtractor:
         elif has_immutable:
             items.append(ConstraintItem(key="mutation", operator="equals", value="immutable"))
 
+        # 6. SQL join semantics (inner vs left/right/full/cross/natural join)
+        sql_join_types: List[str] = []
+        if re.search(r"\binner\s+join\b", lower):
+            sql_join_types.append("inner_join")
+        if re.search(r"\bleft(?:\s+outer)?\s+join\b", lower):
+            sql_join_types.append("left_join")
+        if re.search(r"\bright(?:\s+outer)?\s+join\b", lower):
+            sql_join_types.append("right_join")
+        if re.search(r"\bfull(?:\s+outer)?\s+join\b", lower):
+            sql_join_types.append("full_join")
+        if re.search(r"\bcross\s+join\b", lower):
+            sql_join_types.append("cross_join")
+        if re.search(r"\bnatural\s+join\b", lower):
+            sql_join_types.append("natural_join")
+        if len(sql_join_types) > 1:
+            return DimensionValue(status=MetadataStatus.UNKNOWN, value=None)
+        if len(sql_join_types) == 1:
+            items.append(ConstraintItem(key="sql_join_type", operator="equals", value=sql_join_types[0]))
+
         if items:
             return DimensionValue(status=MetadataStatus.KNOWN, value=items)
         return DimensionValue(status=MetadataStatus.NOT_APPLICABLE, value=None)

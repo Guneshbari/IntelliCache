@@ -316,8 +316,10 @@ jobs:
           python scripts/evaluate_stage3_7_workload.py --test-database-url 'postgresql://postgres:postgres@localhost:5432/intellicache_fastembed_test' --scalability-sizes 100 1000 --perf-iterations 10 --output-dir /tmp/stage3_7_eval
           python -m unittest -v tests.test_stage3_7_1_closure
           python scripts/evaluate_stage3_7_1_closure.py --test-database-url 'postgresql://postgres:postgres@localhost:5432/intellicache_fastembed_test' --output-dir /tmp/stage3_7_1_eval --adaptive-iterations 15
+          python -m unittest -v tests.test_stage3_10_system_validation
+          python scripts/evaluate_stage3_10_system.py --database-url 'postgresql://postgres:postgres@localhost:5432/intellicache_fastembed_test' --requests-per-mode 18 --output-dir /tmp/stage3_10_eval
 
-      - name: Upload Stage 3.2.5, 3.5.5, 3.6, 3.7, and 3.7.1 evaluation reports
+      - name: Upload Stage 3.2.5, 3.5.5, 3.6, 3.7, 3.7.1, and 3.10 evaluation reports
         uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -333,4 +335,6 @@ jobs:
             /tmp/stage3_7_eval/stage3_7_evaluation.md
             /tmp/stage3_7_1_eval/stage3_7_1_closure.json
             /tmp/stage3_7_1_eval/stage3_7_1_closure.md
+            /tmp/stage3_10_eval/stage3_10_evaluation.json
+            /tmp/stage3_10_eval/stage3_10_evaluation.md
           retention-days: 14

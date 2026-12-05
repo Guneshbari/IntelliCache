@@ -59,6 +59,7 @@ from ..core.errors import (
     sanitize_error_message,
 )
 from ..core.fingerprinting import (
+    RESPONSE_AFFECTING_METADATA_KEYS,
     build_canonical_messages,
     generate_fingerprint,
     normalize_text,
@@ -161,6 +162,7 @@ class QueryRequest(BaseModel):
     stream: bool = False
     bypass_cache: bool = False
     conversation_id: Optional[str] = None
+    metadata: Optional[Dict[str, Any]] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -173,7 +175,9 @@ class QueryRequest(BaseModel):
                     f"Client payloads cannot supply compatibility/verification evidence or privacy scope fields: {forbidden_top}."
                 )
             raw_meta = data.get("metadata")
-            if isinstance(raw_meta, dict):
+            if raw_meta is not None:
+                if not isinstance(raw_meta, dict):
+                    raise ValueError("Field 'metadata' must be a JSON object when provided.")
                 forbidden_meta = sorted(
                     k for k in raw_meta.keys()
                     if k in _CLIENT_FORBIDDEN_EVIDENCE_FIELDS or k in ("namespace", "cache_namespace", "tenant")
@@ -183,6 +187,8 @@ class QueryRequest(BaseModel):
                     raise ValueError(
                         f"Client metadata cannot assert compatibility/verification evidence or privacy scope fields: {forbidden_meta}."
                     )
+                if len(json.dumps(raw_meta, default=str)) > 16384:
+                    raise ValueError("Field 'metadata' exceeds maximum serialized payload limit of 16384 characters.")
 
             prompt = data.get("prompt")
             query = data.get("query")
@@ -859,6 +865,16 @@ async def execute_query(
             system_prompt=request.system_prompt,
         )
 
+    # Forward only allowlisted response-affecting metadata keys; server-derived fields always win.
+    gen_metadata: Dict[str, Any] = {}
+    if isinstance(request.metadata, dict):
+        for key in RESPONSE_AFFECTING_METADATA_KEYS:
+            val = request.metadata.get(key)
+            if val is not None:
+                gen_metadata[key] = val
+    gen_metadata["turn_id"] = turn_record.id if turn_record else None
+    gen_metadata["context_status"] = effective_context_status
+
     # Server-derived trusted namespace, principal identity, and privacy scope (clients cannot override)
     gen_request = GenerationRequest(
         model=effective_model,
@@ -873,10 +889,7 @@ async def execute_query(
         principal_id=caller.principal_id,
         visibility=caller.visibility,
         allow_shared_reads=caller.allow_shared_reads,
-        metadata={
-            "turn_id": turn_record.id if turn_record else None,
-            "context_status": effective_context_status,
-        },
+        metadata=gen_metadata,
     )
 
     collector.record_request(

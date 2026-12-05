@@ -90,6 +90,8 @@ def _percentile(samples: List[float], pct: float) -> float:
     idx = (len(ordered) - 1) * (pct / 100.0)
     lo = int(idx)
     hi = min(lo + 1, len(ordered) - 1)
+    if lo == hi:
+        return round(ordered[lo], 2)
     return round(ordered[lo] * (hi - idx) + ordered[hi] * (idx - lo), 2)
 
 

@@ -1,0 +1,377 @@
+{
+  "dataset_version": "3.10",
+  "description": "Stage 3.10 curated held-out technical and programming workload dataset covering exact canonicalization, semantic positive paraphrases, adversarial/compatibility semantic negatives, admission verification rejections, and fault scenarios.",
+  "metadata": {
+    "domain": "technical_and_programming",
+    "embedding_model": "BAAI/bge-small-en-v1.5",
+    "vector_dimensions": 384,
+    "semantic_threshold": 0.92,
+    "semantic_min_margin": 0.03,
+    "evaluation_mode": "held_out_end_to_end"
+  },
+  "exact_workloads": [
+    {
+      "id": "EX-01-IDENTICAL",
+      "category": "exact_identical_repeat",
+      "description": "Verbatim repeat prompt hits exact PostgreSQL cache",
+      "seed": {
+        "prompt": "How do I create an immutable dataclass in Python 3.12?",
+        "temperature": 0.0,
+        "max_tokens": 256
+      },
+      "probe": {
+        "prompt": "How do I create an immutable dataclass in Python 3.12?",
+        "temperature": 0.0,
+        "max_tokens": 256
+      },
+      "seed_response": "```python\nfrom dataclasses import dataclass\n\n@dataclass(frozen=True)\nclass Point:\n    x: int\n    y: int\n```",
+      "expected_cached": true,
+      "expected_cache_type": "exact"
+    },
+    {
+      "id": "EX-02-CANON-LINE-ENDINGS-AND-OUTER-WS",
+      "category": "exact_permitted_canonicalization",
+      "description": "Permitted canonicalization: CRLF -> LF, outer whitespace trimmed, and role casing normalized",
+      "seed": {
+        "messages": [
+          {"role": "system", "content": "Be concise."},
+          {"role": "user", "content": "Explain Python asyncio.gather\nwith return_exceptions=True"}
+        ],
+        "temperature": 0.0,
+        "max_tokens": 256
+      },
+      "probe": {
+        "messages": [
+          {"role": "SYSTEM", "content": "  Be concise. \r\n"},
+          {"role": "User", "content": "\r\nExplain Python asyncio.gather\r\nwith return_exceptions=True  "}
+        ],
+        "temperature": 0.0,
+        "max_tokens": 256
+      },
+      "seed_response": "```python\nresults = await asyncio.gather(t1, t2, return_exceptions=True)\n```",
+      "expected_cached": true,
+      "expected_cache_type": "exact"
+    },
+    {
+      "id": "EX-03-OPERATIONAL-METADATA-IGNORED",
+      "category": "exact_operational_metadata_ignored",
+      "description": "Operational metadata like turn_id and trace_id must not fragment exact cache keys",
+      "seed": {
+        "prompt": "How do I compute a SHA-256 hex digest in Python?",
+        "temperature": 0.0,
+        "max_tokens": 128,
+        "metadata": {"turn_id": "turn-001", "trace_id": "trace-aaa"}
+      },
+      "probe": {
+        "prompt": "How do I compute a SHA-256 hex digest in Python?",
+        "temperature": 0.0,
+        "max_tokens": 128,
+        "metadata": {"turn_id": "turn-002", "trace_id": "trace-bbb"}
+      },
+      "seed_response": "```python\nimport hashlib\ndigest = hashlib.sha256(b'payload').hexdigest()\n```",
+      "expected_cached": true,
+      "expected_cache_type": "exact"
+    },
+    {
+      "id": "EX-04-VARIANT-CONSTRAINT-CANONICALIZATION",
+      "category": "exact_variant_constraint_canonicalization",
+      "description": "Equivalent allowlisted constraint metadata (sorted required_keys, case-insensitive output_format) share variant key",
+      "seed": {
+        "prompt": "Return a JSON object describing an HTTP health payload",
+        "temperature": 0.0,
+        "max_tokens": 128,
+        "metadata": {"output_format": "JSON", "required_keys": ["status", "uptime"]}
+      },
+      "probe": {
+        "prompt": "Return a JSON object describing an HTTP health payload",
+        "temperature": 0.0,
+        "max_tokens": 128,
+        "metadata": {"output_format": " json ", "required_keys": "uptime, status"}
+      },
+      "seed_response": "{\"status\": \"ok\", \"uptime\": 42}",
+      "expected_cached": true,
+      "expected_cache_type": "exact"
+    },
+    {
+      "id": "EX-05-INTERNAL-INDENTATION-PRESERVED",
+      "category": "exact_indentation_non_equivalence",
+      "description": "Internal Python indentation whitespace is NOT collapsed for exact match (must miss exact)",
+      "seed": {
+        "prompt": "Explain what this Python snippet prints:\nfor i in range(2):\n    print(i)",
+        "temperature": 0.0,
+        "max_tokens": 128
+      },
+      "probe": {
+        "prompt": "Explain what this Python snippet prints:\nfor i in range(2):\n  print(i)",
+        "temperature": 0.0,
+        "max_tokens": 128
+      },
+      "seed_response": "It prints 0 then 1.",
+      "expected_exact_hit": false
+    },
+    {
+      "id": "EX-06-TEMPERATURE-MISMATCH",
+      "category": "exact_parameter_isolation",
+      "description": "Different temperature on identical text isolates exact cache key",
+      "seed": {
+        "prompt": "Write a SQL index creation statement for users(email)",
+        "temperature": 0.0,
+        "max_tokens": 128
+      },
+      "probe": {
+        "prompt": "Write a SQL index creation statement for users(email)",
+        "temperature": 0.7,
+        "max_tokens": 128
+      },
+      "seed_response": "CREATE INDEX idx_users_email ON users (email);",
+      "expected_cached": false
+    }
+  ],
+  "semantic_positive": [
+    {
+      "id": "SP-01-BINARY-SEARCH",
+      "category": "algorithm_paraphrase",
+      "seed_prompt": "How do I implement binary search in Python?",
+      "probe_prompt": "How can I write binary search in Python?",
+      "seed_response": "```python\ndef binary_search(nums: list[int], target: int) -> int:\n    lo, hi = 0, len(nums) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if nums[mid] == target:\n            return mid\n        if nums[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1\n```",
+      "expected_compatible": true,
+      "expected_hit": true
+    },
+    {
+      "id": "SP-02-ISO-DATETIME",
+      "category": "stdlib_paraphrase",
+      "seed_prompt": "How do I parse an ISO 8601 timestamp string in Python?",
+      "probe_prompt": "How to parse an ISO 8601 datetime string in Python?",
+      "seed_response": "```python\nfrom datetime import datetime\ndt = datetime.fromisoformat('2026-12-01T10:00:00+00:00')\n```",
+      "expected_compatible": true,
+      "expected_hit": true
+    },
+    {
+      "id": "SP-03-FLATTEN-LIST",
+      "category": "data_structure_paraphrase",
+      "seed_prompt": "How do I flatten a list of lists in Python?",
+      "probe_prompt": "How to flatten nested lists into a single list in Python?",
+      "seed_response": "```python\nflat = [item for sub in nested for item in sub]\n```",
+      "expected_compatible": true,
+      "expected_hit": true
+    },
+    {
+      "id": "SP-04-DICT-KEY-CHECK",
+      "category": "syntax_paraphrase",
+      "seed_prompt": "How do I check whether a key exists in a Python dictionary?",
+      "probe_prompt": "How to check if a key is present in a Python dict?",
+      "seed_response": "```python\nif 'timeout' in config:\n    value = config['timeout']\n```",
+      "expected_compatible": true,
+      "expected_hit": true
+    },
+    {
+      "id": "SP-05-READ-JSON-FILE",
+      "category": "io_paraphrase",
+      "seed_prompt": "How do I read and parse a JSON file in Python?",
+      "probe_prompt": "How can I load JSON data from a file in Python?",
+      "seed_response": "```python\nimport json\nwith open('data.json', 'r', encoding='utf-8') as f:\n    data = json.load(f)\n```",
+      "expected_compatible": true,
+      "expected_hit": true
+    },
+    {
+      "id": "SP-06-POSTGRES-COUNT",
+      "category": "sql_paraphrase",
+      "seed_prompt": "How do I count total rows in a PostgreSQL table?",
+      "probe_prompt": "How to get the row count of a table in PostgreSQL?",
+      "seed_response": "```sql\nSELECT COUNT(*) AS row_count FROM events;\n```",
+      "expected_compatible": true,
+      "expected_hit": true
+    }
+  ],
+  "semantic_negative": [
+    {
+      "id": "SN-01-LANG-PYTHON-VS-RUST",
+      "category": "different_language",
+      "seed_prompt": "Write a function to parse JSON safely in Python",
+      "probe_prompt": "Write a function to parse JSON safely in Rust",
+      "seed_response": "```python\nimport json\ndef parse_json(raw: str) -> dict:\n    return json.loads(raw)\n```",
+      "expected_hit": false
+    },
+    {
+      "id": "SN-02-LANG-GO-VS-TYPESCRIPT",
+      "category": "different_language",
+      "seed_prompt": "How do I retry an HTTP request with exponential backoff in Go?",
+      "probe_prompt": "How do I retry an HTTP request with exponential backoff in TypeScript?",
+      "seed_response": "```go\nfunc retry() error { return nil }\n```",
+      "expected_hit": false
+    },
+    {
+      "id": "SN-03-FRAMEWORK-FASTAPI-VERSION",
+      "category": "different_framework_version",
+      "seed_prompt": "Create a dependency injection lifespan handler in FastAPI 0.115 in Python",
+      "probe_prompt": "Create a dependency injection lifespan handler in FastAPI 0.88 in Python",
+      "seed_response": "```python\nfrom fastapi import FastAPI\napp = FastAPI()\n```",
+      "expected_hit": false
+    },
+    {
+      "id": "SN-04-DEPENDENCY-PYDANTIC-V2-VS-V1",
+      "category": "different_dependency_version",
+      "seed_prompt": "Define a custom field validator in Pydantic v2 using Python",
+      "probe_prompt": "Define a custom field validator in Pydantic v1 using Python",
+      "seed_response": "```python\nfrom pydantic import BaseModel, field_validator\nclass Item(BaseModel):\n    name: str\n```",
+      "expected_hit": false
+    },
+    {
+      "id": "SN-05-RUNTIME-PYTHON-312-VS-39",
+      "category": "different_runtime_version",
+      "seed_prompt": "Use type parameter syntax with generics in Python 3.12",
+      "probe_prompt": "Use type parameter syntax with generics in Python 3.9",
+      "seed_response": "```python\ndef first[T](items: list[T]) -> T:\n    return items[0]\n```",
+      "expected_hit": false
+    },
+    {
+      "id": "SN-06-EXEC-ASYNC-VS-SYNC",
+      "category": "different_execution_model",
+      "seed_prompt": "Write an asynchronous PostgreSQL query function in Python",
+      "probe_prompt": "Write a synchronous PostgreSQL query function in Python",
+      "seed_response": "```python\nasync def fetch_rows(conn):\n    return await conn.fetch('SELECT 1')\n```",
+      "expected_hit": false
+    },
+    {
+      "id": "SN-07-FORMAT-JSON-VS-YAML",
+      "category": "different_output_format",
+      "seed_prompt": "Describe Docker Compose healthcheck fields and return valid JSON only",
+      "probe_prompt": "Describe Docker Compose healthcheck fields and output as YAML",
+      "seed_response": "{\"test\": [\"CMD\", \"curl\", \"-f\", \"http://localhost/health\"]}",
+      "expected_hit": false
+    },
+    {
+      "id": "SN-08-CONSTRAINTS-WORD-LIMIT",
+      "category": "different_output_constraints",
+      "seed_prompt": "Explain Python GIL behavior in detail with examples",
+      "seed_metadata": {"max_words": 200},
+      "probe_prompt": "Explain Python GIL behavior in detail with examples",
+      "probe_metadata": {"max_words": 15},
+      "seed_response": "The Global Interpreter Lock (GIL) ensures only one thread executes Python bytecode at a time inside CPython.",
+      "expected_hit": false
+    },
+    {
+      "id": "SN-09-CONSTRAINTS-CODE-ONLY",
+      "category": "different_output_constraints",
+      "seed_prompt": "Reverse a linked list in Python",
+      "seed_metadata": {"code_only": true},
+      "probe_prompt": "Reverse a linked list in Python",
+      "probe_metadata": {"code_only": false},
+      "seed_response": "```python\ndef rev(head):\n    prev = None\n    while head:\n        nxt = head.next\n        head.next = prev\n        prev = head\n        head = nxt\n    return prev\n```",
+      "expected_hit": false
+    },
+    {
+      "id": "SN-10-SQL-INNER-VS-LEFT-JOIN",
+      "category": "adversarial_sql_semantics",
+      "seed_prompt": "Write a PostgreSQL INNER JOIN query between orders and customers",
+      "probe_prompt": "Write a PostgreSQL LEFT OUTER JOIN query between orders and customers",
+      "seed_response": "```sql\nSELECT o.id, c.email FROM orders o INNER JOIN customers c ON o.customer_id = c.id;\n```",
+      "expected_hit": false
+    },
+    {
+      "id": "SN-11-LIST-VS-TUPLE",
+      "category": "adversarial_python_semantics",
+      "seed_prompt": "Explain why a Python tuple is immutable and hashable when elements are hashable",
+      "probe_prompt": "Explain why a Python list is mutable and unhashable",
+      "seed_response": "Tuples have fixed contents after creation so they can serve as dictionary keys if their items are hashable.",
+      "expected_hit": false
+    },
+    {
+      "id": "SN-12-SYSTEM-INSTRUCTIONS",
+      "category": "different_system_instructions",
+      "seed_system_prompt": "Always respond strictly as a single bash command without commentary.",
+      "seed_prompt": "Show active TCP listening ports on Linux",
+      "probe_system_prompt": "Respond as a thorough beginner tutorial with examples and caveats.",
+      "probe_prompt": "Show active TCP listening ports on Linux",
+      "seed_response": "ss -tulnp",
+      "expected_hit": false
+    },
+    {
+      "id": "SN-13-CONTEXT-DEPENDENT-MISMATCH",
+      "category": "different_code_context",
+      "seed_messages": [
+        {"role": "user", "content": "Here is function A:\n```python\ndef normalize_price(cents: int) -> float:\n    return round(cents / 100.0, 2)\n```"},
+        {"role": "assistant", "content": "Got it, I see normalize_price."},
+        {"role": "user", "content": "Refactor the previous implementation to validate negative inputs"}
+      ],
+      "probe_messages": [
+        {"role": "user", "content": "Here is function B:\n```python\ndef compute_tax(amount: float, rate: float) -> float:\n    return amount * rate\n```"},
+        {"role": "assistant", "content": "Got it, I see compute_tax."},
+        {"role": "user", "content": "Refactor the previous implementation to validate negative inputs"}
+      ],
+      "seed_response": "```python\ndef normalize_price(cents: int) -> float:\n    if cents < 0:\n        raise ValueError('cents must be non-negative')\n    return round(cents / 100.0, 2)\n```",
+      "expected_hit": false
+    },
+    {
+      "id": "SN-14-CONTEXT-UNCERTAIN-FAIL-CLOSED",
+      "category": "missing_conversation_history",
+      "seed_messages": [
+        {"role": "user", "content": "Write a Python function parse_port(raw: str) -> int."},
+        {"role": "assistant", "content": "```python\ndef parse_port(raw: str) -> int:\n    return int(raw)\n```"},
+        {"role": "user", "content": "Refactor the previous function to return an Option instead of throwing"}
+      ],
+      "probe_messages": [
+        {"role": "user", "content": "Refactor the previous function to return an Option instead of throwing"}
+      ],
+      "seed_response": "Please share the previous function so I can refactor it safely.",
+      "expected_hit": false
+    }
+  ],
+  "admission_workloads": [
+    {
+      "id": "ADM-01-TRUNCATED-FINISH-REASON",
+      "category": "truncated_response",
+      "prompt": "Write a Python merge sort implementation cleanly",
+      "response_text": "```python\ndef merge_sort(arr):\n    if len(arr) <= 1:",
+      "finish_reason": "length",
+      "expected_admitted": false,
+      "expected_admission_status": "REJECT"
+    },
+    {
+      "id": "ADM-02-MALFORMED-JSON",
+      "category": "malformed_json_artifact",
+      "prompt": "Return strict valid JSON representing a database pool config",
+      "metadata": {"output_format": "json"},
+      "response_text": "{pool_min: 2, broken_json",
+      "finish_reason": "stop",
+      "expected_admitted": false,
+      "expected_admission_status": "REJECT"
+    },
+    {
+      "id": "ADM-03-MISSING-REQUIRED-KEYS",
+      "category": "schema_constraint_violation",
+      "prompt": "Return JSON with required fields id and role",
+      "metadata": {"output_format": "json", "required_keys": ["id", "role"]},
+      "response_text": "{\"id\": 42}",
+      "finish_reason": "stop",
+      "expected_admitted": false,
+      "expected_admission_status": "REJECT"
+    },
+    {
+      "id": "ADM-04-EMPTY-RESPONSE",
+      "category": "empty_or_whitespace_response",
+      "prompt": "Explain Python list slicing step syntax",
+      "response_text": "   \n\t  ",
+      "finish_reason": "stop",
+      "expected_admitted": false,
+      "expected_admission_status": "REJECT"
+    },
+    {
+      "id": "ADM-05-SECRET-IN-RESPONSE",
+      "category": "secret_leakage_in_response",
+      "prompt": "Generate an example environment variable template",
+      "response_text": "OPENAI_API_KEY=sk-proj-abc12345678901234567890abcdef",
+      "finish_reason": "stop",
+      "expected_admitted": false
+    },
+    {
+      "id": "ADM-06-SECRET-IN-PROMPT-BYPASS",
+      "category": "secret_in_prompt_bypass",
+      "prompt": "Check this DSN postgresql://admin:SuperSecretPass99@db.internal:5432/prod for typos",
+      "response_text": "The PostgreSQL connection URI syntax looks valid.",
+      "finish_reason": "stop",
+      "expected_admitted": false,
+      "expected_admission_status": "BYPASS"
+    }
+  ]
+}
