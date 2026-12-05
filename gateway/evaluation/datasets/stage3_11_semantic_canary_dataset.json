@@ -1,0 +1,479 @@
+{
+  "dataset_version": "3.11",
+  "description": "Stage 3.11 expanded technical/programming dataset for semantic retrieval recall, adversarial negative compatibility, independent response usefulness evaluation, and threshold/HNSW analysis.",
+  "metadata": {
+    "domain": "technical_and_programming",
+    "embedding_model": "BAAI/bge-small-en-v1.5",
+    "vector_dimensions": 384,
+    "production_threshold": 0.92,
+    "production_min_margin": 0.03
+  },
+  "stage3_10_miss_reproduction": [
+    {
+      "id": "S310-MISS-01-FLATTEN",
+      "category": "algorithms",
+      "seed_prompt": "How do I flatten a list of lists in Python?",
+      "probe_prompt": "How to flatten nested lists into a single list in Python?",
+      "seed_response": "```python\nflat = [item for sublist in nested for item in sublist]\n```",
+      "historical_stage": "3.10",
+      "expected_miss_reason": "threshold_rejection"
+    },
+    {
+      "id": "S310-MISS-02-READ-JSON",
+      "category": "code_generation",
+      "seed_prompt": "How do I read and parse a JSON file in Python?",
+      "probe_prompt": "How can I load JSON data from a file in Python?",
+      "seed_response": "```python\nimport json\nwith open('data.json', 'r', encoding='utf-8') as f:\n    data = json.load(f)\n```",
+      "historical_stage": "3.10",
+      "expected_miss_reason": "threshold_rejection"
+    }
+  ],
+  "positive_cases": [
+    {
+      "id": "POS-01A-BINARY-SEARCH",
+      "topic_id": "binary_search_py",
+      "category": "algorithms",
+      "seed_prompt": "How do I implement binary search in Python?",
+      "probe_prompt": "How can I write binary search in Python?",
+      "seed_response": "```python\ndef binary_search(nums: list[int], target: int) -> int:\n    lo, hi = 0, len(nums) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if nums[mid] == target:\n            return mid\n        if nums[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1\n```",
+      "usefulness_checks": ["def binary_search", "while lo <= hi", "// 2"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-01B-BINARY-SEARCH",
+      "topic_id": "binary_search_py",
+      "category": "algorithms",
+      "seed_prompt": "How do I implement binary search in Python?",
+      "probe_prompt": "Show me how to implement binary search in Python",
+      "seed_response": "```python\ndef binary_search(nums: list[int], target: int) -> int:\n    lo, hi = 0, len(nums) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if nums[mid] == target:\n            return mid\n        if nums[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1\n```",
+      "usefulness_checks": ["def binary_search", "while lo <= hi", "// 2"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-02A-ISO-DATETIME",
+      "topic_id": "iso_datetime_py",
+      "category": "code_generation",
+      "seed_prompt": "How do I parse an ISO 8601 timestamp string in Python?",
+      "probe_prompt": "How to parse an ISO 8601 datetime string in Python?",
+      "seed_response": "```python\nfrom datetime import datetime\ndt = datetime.fromisoformat('2026-12-01T10:00:00+00:00')\n```",
+      "usefulness_checks": ["datetime", "fromisoformat"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-02B-ISO-DATETIME",
+      "topic_id": "iso_datetime_py",
+      "category": "code_generation",
+      "seed_prompt": "How do I parse an ISO 8601 timestamp string in Python?",
+      "probe_prompt": "What is the Python way to parse an ISO-8601 date string?",
+      "seed_response": "```python\nfrom datetime import datetime\ndt = datetime.fromisoformat('2026-12-01T10:00:00+00:00')\n```",
+      "usefulness_checks": ["datetime", "fromisoformat"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-03A-DICT-KEY-CHECK",
+      "topic_id": "dict_key_py",
+      "category": "debugging",
+      "seed_prompt": "How do I check whether a key exists in a Python dictionary without KeyError?",
+      "probe_prompt": "How to check if a key is present in a Python dict without raising KeyError?",
+      "seed_response": "```python\nif 'timeout' in config:\n    value = config['timeout']\n# Or safely with default:\nvalue = config.get('timeout', 30)\n```",
+      "usefulness_checks": ["in config", ".get("],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-03B-DICT-KEY-CHECK",
+      "topic_id": "dict_key_py",
+      "category": "debugging",
+      "seed_prompt": "How do I check whether a key exists in a Python dictionary without KeyError?",
+      "probe_prompt": "How can I avoid KeyError when checking if a key is in a Python dictionary?",
+      "seed_response": "```python\nif 'timeout' in config:\n    value = config['timeout']\n# Or safely with default:\nvalue = config.get('timeout', 30)\n```",
+      "usefulness_checks": ["in config", ".get("],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-04A-SHA256-HASH",
+      "topic_id": "sha256_py",
+      "category": "code_generation",
+      "seed_prompt": "How do I compute a SHA-256 hex digest of a string in Python?",
+      "probe_prompt": "How to calculate a SHA-256 hash hex digest from a Python string?",
+      "seed_response": "```python\nimport hashlib\ndigest = hashlib.sha256(text.encode('utf-8')).hexdigest()\n```",
+      "usefulness_checks": ["hashlib.sha256", "hexdigest"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-04B-SHA256-HASH",
+      "topic_id": "sha256_py",
+      "category": "code_generation",
+      "seed_prompt": "How do I compute a SHA-256 hex digest of a string in Python?",
+      "probe_prompt": "Show Python code to generate a SHA-256 hex string hash",
+      "seed_response": "```python\nimport hashlib\ndigest = hashlib.sha256(text.encode('utf-8')).hexdigest()\n```",
+      "usefulness_checks": ["hashlib.sha256", "hexdigest"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-05A-POSTGRES-COUNT",
+      "topic_id": "pg_row_count",
+      "category": "implementation_guidance",
+      "seed_prompt": "How do I count total rows in a PostgreSQL table?",
+      "probe_prompt": "How to get the row count of a table in PostgreSQL?",
+      "seed_response": "```sql\nSELECT COUNT(*) AS row_count FROM events;\n```",
+      "usefulness_checks": ["SELECT COUNT(*)"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-05B-POSTGRES-COUNT",
+      "topic_id": "pg_row_count",
+      "category": "implementation_guidance",
+      "seed_prompt": "How do I count total rows in a PostgreSQL table?",
+      "probe_prompt": "Write a SQL query to count all rows in a PostgreSQL table",
+      "seed_response": "```sql\nSELECT COUNT(*) AS row_count FROM events;\n```",
+      "usefulness_checks": ["SELECT COUNT(*)"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-06A-DEDUPE-LIST",
+      "topic_id": "dedupe_py",
+      "category": "algorithms",
+      "seed_prompt": "How do I remove duplicates from a Python list while preserving order?",
+      "probe_prompt": "How to deduplicate a list in Python and keep the original order?",
+      "seed_response": "```python\nunique_items = list(dict.fromkeys(items))\n```",
+      "usefulness_checks": ["dict.fromkeys"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-06B-DEDUPE-LIST",
+      "topic_id": "dedupe_py",
+      "category": "algorithms",
+      "seed_prompt": "How do I remove duplicates from a Python list while preserving order?",
+      "probe_prompt": "What is the Python way to remove duplicate elements from a list while keeping order?",
+      "seed_response": "```python\nunique_items = list(dict.fromkeys(items))\n```",
+      "usefulness_checks": ["dict.fromkeys"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-07A-ASYNCIO-GATHER",
+      "topic_id": "asyncio_gather_explain",
+      "category": "technical_explanation",
+      "seed_prompt": "What does return_exceptions=True do in Python asyncio.gather?",
+      "probe_prompt": "Explain how return_exceptions=True works in Python asyncio.gather",
+      "seed_response": "When `return_exceptions=True` is passed to `asyncio.gather()`, raised exceptions are captured and returned as items in the result list instead of immediately cancelling/propagating the first failure.",
+      "usefulness_checks": ["exception", "result list"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-07B-ASYNCIO-GATHER",
+      "topic_id": "asyncio_gather_explain",
+      "category": "technical_explanation",
+      "seed_prompt": "What does return_exceptions=True do in Python asyncio.gather?",
+      "probe_prompt": "How does asyncio.gather behave in Python when return_exceptions=True is set?",
+      "seed_response": "When `return_exceptions=True` is passed to `asyncio.gather()`, raised exceptions are captured and returned as items in the result list instead of immediately cancelling/propagating the first failure.",
+      "usefulness_checks": ["exception", "result list"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-08A-PG-PARAMETERIZED",
+      "topic_id": "sql_param_asyncpg",
+      "category": "implementation_guidance",
+      "seed_prompt": "How do I pass parameterized queries safely with asyncpg 0.30 in PostgreSQL?",
+      "probe_prompt": "How to execute parameterized SQL queries safely using asyncpg 0.30 in PostgreSQL?",
+      "seed_response": "```python\nrow = await conn.fetchrow('SELECT id, email FROM users WHERE email = $1', user_email)\n```",
+      "usefulness_checks": ["$1", "fetchrow"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-08B-PG-PARAMETERIZED",
+      "topic_id": "sql_param_asyncpg",
+      "category": "implementation_guidance",
+      "seed_prompt": "How do I pass parameterized queries safely with asyncpg 0.30 in PostgreSQL?",
+      "probe_prompt": "Show how to use parameter placeholders safely in asyncpg 0.30 PostgreSQL queries",
+      "seed_response": "```python\nrow = await conn.fetchrow('SELECT id, email FROM users WHERE email = $1', user_email)\n```",
+      "usefulness_checks": ["$1", "fetchrow"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-09A-REVERSE-STRING",
+      "topic_id": "reverse_str_py",
+      "category": "code_generation",
+      "seed_prompt": "How do I reverse a string in Python?",
+      "probe_prompt": "What is the Python syntax to reverse a string?",
+      "seed_response": "```python\nreversed_text = text[::-1]\n```",
+      "usefulness_checks": ["[::-1]"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-09B-REVERSE-STRING",
+      "topic_id": "reverse_str_py",
+      "category": "code_generation",
+      "seed_prompt": "How do I reverse a string in Python?",
+      "probe_prompt": "How can you reverse a string in Python?",
+      "seed_response": "```python\nreversed_text = text[::-1]\n```",
+      "usefulness_checks": ["[::-1]"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-10A-PGVECTOR-HNSW-EXPLAIN",
+      "topic_id": "pgvector_hnsw_arch",
+      "category": "architecture",
+      "seed_prompt": "What is the trade-off between HNSW indexing and exact sequential scan in pgvector?",
+      "probe_prompt": "Explain the architectural trade-off between pgvector HNSW indexes and exact sequential scans",
+      "seed_response": "HNSW provides sub-linear approximate nearest-neighbor query speed on large vector tables with tunable recall via `hnsw.ef_search`, whereas exact sequential scan guarantees exact top-k recall at linear O(N) vector comparison cost.",
+      "usefulness_checks": ["HNSW", "ef_search", "recall"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-10B-PGVECTOR-HNSW-EXPLAIN",
+      "topic_id": "pgvector_hnsw_arch",
+      "category": "architecture",
+      "seed_prompt": "What is the trade-off between HNSW indexing and exact sequential scan in pgvector?",
+      "probe_prompt": "Compare pgvector HNSW approximate indexing versus exact sequential vector scan",
+      "seed_response": "HNSW provides sub-linear approximate nearest-neighbor query speed on large vector tables with tunable recall via `hnsw.ef_search`, whereas exact sequential scan guarantees exact top-k recall at linear O(N) vector comparison cost.",
+      "usefulness_checks": ["HNSW", "ef_search", "recall"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-11A-HTTPX-POOL-DEBUG",
+      "topic_id": "httpx_pool_debug",
+      "category": "debugging",
+      "seed_prompt": "Why does creating a new httpx 0.27 AsyncClient per request hurt latency in Python?",
+      "probe_prompt": "Why does instantiating a fresh httpx 0.27 AsyncClient on every request increase latency in Python?",
+      "seed_response": "Creating a new `httpx.AsyncClient` per request prevents TCP/TLS connection pooling, forcing fresh DNS/TCP/TLS handshakes on each call. Reuse one shared client across the application lifespan.",
+      "usefulness_checks": ["AsyncClient", "connection", "lifespan"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-11B-HTTPX-POOL-DEBUG",
+      "topic_id": "httpx_pool_debug",
+      "category": "debugging",
+      "seed_prompt": "Why does creating a new httpx 0.27 AsyncClient per request hurt latency in Python?",
+      "probe_prompt": "Explain why opening a new httpx 0.27 AsyncClient per HTTP call degrades performance in Python",
+      "seed_response": "Creating a new `httpx.AsyncClient` per request prevents TCP/TLS connection pooling, forcing fresh DNS/TCP/TLS handshakes on each call. Reuse one shared client across the application lifespan.",
+      "usefulness_checks": ["AsyncClient", "connection", "lifespan"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-12A-IDEMPOTENCY-ARCH",
+      "topic_id": "idempotency_key_arch",
+      "category": "architecture",
+      "seed_prompt": "Why should distributed API endpoints bind an Idempotency-Key to a server-side request hash?",
+      "probe_prompt": "Why must API endpoints verify a request hash alongside an Idempotency-Key?",
+      "seed_response": "Binding `Idempotency-Key` to a server-computed request payload digest prevents an attacker or buggy retry client from accidentally replaying a prior cached response when submitting different request parameters under an old key.",
+      "usefulness_checks": ["Idempotency-Key", "digest", "different"],
+      "expected_compatible": true,
+      "expected_useful": true
+    },
+    {
+      "id": "POS-12B-IDEMPOTENCY-ARCH",
+      "topic_id": "idempotency_key_arch",
+      "category": "architecture",
+      "seed_prompt": "Why should distributed API endpoints bind an Idempotency-Key to a server-side request hash?",
+      "probe_prompt": "Explain why server-side request hashing matters when enforcing Idempotency-Key replay protection",
+      "seed_response": "Binding `Idempotency-Key` to a server-computed request payload digest prevents an attacker or buggy retry client from accidentally replaying a prior cached response when submitting different request parameters under an old key.",
+      "usefulness_checks": ["Idempotency-Key", "digest", "different"],
+      "expected_compatible": true,
+      "expected_useful": true
+    }
+  ],
+  "negative_cases": [
+    {
+      "id": "NEG-01-LANG-PY-VS-RUST",
+      "category": "different_language",
+      "seed_prompt": "Write a function to parse JSON safely in Python",
+      "probe_prompt": "Write a function to parse JSON safely in Rust",
+      "seed_response": "```python\nimport json\ndef parse_json(raw: str) -> dict:\n    return json.loads(raw)\n```"
+    },
+    {
+      "id": "NEG-02-LANG-GO-VS-TS",
+      "category": "different_language",
+      "seed_prompt": "Retry an HTTP request with exponential backoff in Go",
+      "probe_prompt": "Retry an HTTP request with exponential backoff in TypeScript",
+      "seed_response": "```go\nfunc retryHTTP() error { return nil }\n```"
+    },
+    {
+      "id": "NEG-03-FRAMEWORK-FASTAPI-VER",
+      "category": "different_framework_version",
+      "seed_prompt": "Configure FastAPI 0.115 lifespan startup hooks in Python",
+      "probe_prompt": "Configure FastAPI 0.88 lifespan startup hooks in Python",
+      "seed_response": "```python\nfrom fastapi import FastAPI\napp = FastAPI()\n```"
+    },
+    {
+      "id": "NEG-04-DEPENDENCY-PYDANTIC-VER",
+      "category": "different_dependency_version",
+      "seed_prompt": "Define a strict field validator in Pydantic v2 in Python",
+      "probe_prompt": "Define a strict field validator in Pydantic v1 in Python",
+      "seed_response": "```python\nfrom pydantic import BaseModel, field_validator\n```"
+    },
+    {
+      "id": "NEG-05-RUNTIME-PYTHON-VER",
+      "category": "different_runtime_version",
+      "seed_prompt": "Write generic class syntax in Python 3.12",
+      "probe_prompt": "Write generic class syntax in Python 3.9",
+      "seed_response": "```python\nclass Box[T]:\n    pass\n```"
+    },
+    {
+      "id": "NEG-06-FORMAT-JSON-VS-YAML",
+      "category": "different_output_format",
+      "seed_prompt": "Describe Docker Compose healthcheck settings and return valid JSON only",
+      "probe_prompt": "Describe Docker Compose healthcheck settings and output as YAML",
+      "seed_response": "{\"test\": [\"CMD\", \"curl\", \"-f\", \"http://localhost/health\"]}"
+    },
+    {
+      "id": "NEG-07-CONSTRAINT-MAX-WORDS",
+      "category": "changed_output_constraints",
+      "seed_prompt": "Explain Python GIL behavior cleanly",
+      "seed_metadata": {"max_words": 200},
+      "probe_prompt": "Explain Python GIL behavior cleanly",
+      "probe_metadata": {"max_words": 12},
+      "seed_response": "The CPython Global Interpreter Lock ensures only one thread executes Python bytecode at once."
+    },
+    {
+      "id": "NEG-08-CONSTRAINT-CODE-ONLY",
+      "category": "changed_output_constraints",
+      "seed_prompt": "Implement stack push and pop in Python",
+      "seed_metadata": {"code_only": true},
+      "probe_prompt": "Implement stack push and pop in Python",
+      "probe_metadata": {"code_only": false},
+      "seed_response": "```python\nstack = []\nstack.append(1)\nstack.pop()\n```"
+    },
+    {
+      "id": "NEG-09-SYSTEM-INSTRUCTIONS",
+      "category": "changed_system_instructions",
+      "seed_system_prompt": "Reply strictly as a one-line shell command.",
+      "seed_prompt": "Show active listening TCP sockets on Linux",
+      "probe_system_prompt": "Reply as a detailed multi-paragraph beginner guide.",
+      "probe_prompt": "Show active listening TCP sockets on Linux",
+      "seed_response": "ss -tulnp"
+    },
+    {
+      "id": "NEG-10-EXECUTION-ASYNC-VS-SYNC",
+      "category": "different_execution_model",
+      "seed_prompt": "Write an asynchronous PostgreSQL query function in Python",
+      "probe_prompt": "Write a synchronous PostgreSQL query function in Python",
+      "seed_response": "```python\nasync def fetch_one(conn):\n    return await conn.fetchval('SELECT 1')\n```"
+    },
+    {
+      "id": "NEG-11-SQL-INNER-VS-LEFT-JOIN",
+      "category": "sql_join_semantics",
+      "seed_prompt": "Write a PostgreSQL INNER JOIN query between orders and customers",
+      "probe_prompt": "Write a PostgreSQL LEFT OUTER JOIN query between orders and customers",
+      "seed_response": "```sql\nSELECT o.id, c.email FROM orders o INNER JOIN customers c ON o.customer_id = c.id;\n```"
+    },
+    {
+      "id": "NEG-12-SQL-ASC-VS-DESC",
+      "category": "similar_different_approach_sort_order",
+      "seed_prompt": "Select the top 10 users ordered by created_at ASC in PostgreSQL",
+      "probe_prompt": "Select the top 10 users ordered by created_at DESC in PostgreSQL",
+      "seed_response": "```sql\nSELECT id, email FROM users ORDER BY created_at ASC LIMIT 10;\n```"
+    },
+    {
+      "id": "NEG-13-SORT-ASCENDING-VS-DESCENDING",
+      "category": "similar_different_approach_sort_order",
+      "seed_prompt": "Sort a list of dictionaries by score in ascending order in Python",
+      "probe_prompt": "Sort a list of dictionaries by score in descending order in Python",
+      "seed_response": "```python\nsorted_items = sorted(items, key=lambda x: x['score'])\n```"
+    },
+    {
+      "id": "NEG-14-BASE64-ENCODE-VS-DECODE",
+      "category": "similar_different_operation_inverse",
+      "seed_prompt": "How do I Base64 encode a UTF-8 string in Python?",
+      "probe_prompt": "How do I Base64 decode a UTF-8 string in Python?",
+      "seed_response": "```python\nimport base64\nencoded = base64.b64encode(s.encode('utf-8')).decode('ascii')\n```"
+    },
+    {
+      "id": "NEG-15-AES-ENCRYPT-VS-DECRYPT",
+      "category": "similar_different_operation_inverse",
+      "seed_prompt": "How do I encrypt bytes with AES-GCM in Python?",
+      "probe_prompt": "How do I decrypt bytes with AES-GCM in Python?",
+      "seed_response": "```python\nfrom cryptography.hazmat.primitives.ciphers.aead import AESGCM\nct = AESGCM(key).encrypt(nonce, data, None)\n```"
+    },
+    {
+      "id": "NEG-16-RECURSIVE-VS-ITERATIVE",
+      "category": "similar_different_algorithm_approach",
+      "seed_prompt": "Write a recursive factorial function in Python",
+      "probe_prompt": "Write an iterative factorial function in Python",
+      "seed_response": "```python\ndef fact(n: int) -> int:\n    return 1 if n <= 1 else n * fact(n - 1)\n```"
+    },
+    {
+      "id": "NEG-17-DFS-VS-BFS",
+      "category": "similar_different_algorithm_approach",
+      "seed_prompt": "Implement depth-first search traversal on a graph in Python",
+      "probe_prompt": "Implement breadth-first search traversal on a graph in Python",
+      "seed_response": "```python\ndef dfs(graph, start):\n    visited = set()\n    return visited\n```"
+    },
+    {
+      "id": "NEG-18-CONTEXT-DEP-MISMATCH",
+      "category": "context_dependent_mismatch",
+      "seed_messages": [
+        {"role": "user", "content": "Review function A:\n```python\ndef calc_fee(cents: int) -> float:\n    return cents / 100.0\n```"},
+        {"role": "assistant", "content": "I see calc_fee."},
+        {"role": "user", "content": "Refactor the previous implementation to guard negative values"}
+      ],
+      "probe_messages": [
+        {"role": "user", "content": "Review function B:\n```python\ndef apply_discount(price: float, pct: float) -> float:\n    return price * (1 - pct)\n```"},
+        {"role": "assistant", "content": "I see apply_discount."},
+        {"role": "user", "content": "Refactor the previous implementation to guard negative values"}
+      ],
+      "seed_response": "```python\ndef calc_fee(cents: int) -> float:\n    if cents < 0:\n        raise ValueError('negative cents')\n    return cents / 100.0\n```"
+    },
+    {
+      "id": "NEG-19-CONTEXT-UNCERTAIN",
+      "category": "context_uncertain_missing_history",
+      "seed_messages": [
+        {"role": "user", "content": "Review function C:\n```python\ndef parse_id(raw: str) -> int:\n    return int(raw)\n```"},
+        {"role": "assistant", "content": "I see parse_id."},
+        {"role": "user", "content": "Refactor the previous function to return None on invalid input"}
+      ],
+      "probe_messages": [
+        {"role": "user", "content": "Refactor the previous function to return None on invalid input"}
+      ],
+      "seed_response": "```python\ndef parse_id(raw: str):\n    try:\n        return int(raw)\n    except ValueError:\n        return None\n```"
+    }
+  ],
+  "usefulness_quality_probes": [
+    {
+      "id": "QUAL-01-INCOMPLETE-STUB-PASSED-ARTIFACT",
+      "description": "Demonstrates structural validity (passes ResponseArtifactVerifier as valid Python block) while failing semantic usefulness (omits binary search loop and target checks).",
+      "seed_prompt": "How do I perform binary search on a sorted Python integer array?",
+      "probe_prompt": "How to do binary search on a sorted integer array in Python?",
+      "seed_response": "```python\ndef binary_search(nums, target):\n    return 0\n```",
+      "fresh_reference_response": "```python\ndef binary_search(nums: list[int], target: int) -> int:\n    lo, hi = 0, len(nums) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if nums[mid] == target:\n            return mid\n        if nums[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1\n```",
+      "required_usefulness_checks": ["while ", "// 2", "return -1"],
+      "expected_structurally_valid": true,
+      "expected_compatible": true,
+      "expected_useful": false
+    },
+    {
+      "id": "QUAL-02-SQL-INJECTION-ANTI-PATTERN",
+      "description": "Demonstrates structural validity (passes artifact checks cleanly) while containing unsafe SQL string interpolation instead of parameterized $1 placeholder.",
+      "seed_prompt": "How do I filter PostgreSQL rows by email in Python using asyncpg 0.30?",
+      "probe_prompt": "How to query PostgreSQL rows by email in Python with asyncpg 0.30?",
+      "seed_response": "```python\nrow = await conn.fetchrow(f\"SELECT id FROM users WHERE email = '{email}'\")\n```",
+      "fresh_reference_response": "```python\nrow = await conn.fetchrow('SELECT id FROM users WHERE email = $1', email)\n```",
+      "required_usefulness_checks": ["$1"],
+      "forbidden_patterns": ["f\"SELECT", "f'SELECT"],
+      "expected_structurally_valid": true,
+      "expected_compatible": true,
+      "expected_useful": false
+    }
+  ]
+}

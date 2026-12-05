@@ -384,6 +384,7 @@ class CompatibilityExtractor:
         )
         conceptual_starts = (
             "what is ", "what are ", "explain ", "difference between ", "why does ",
+            "why is ", "why are ", "why should ", "why must ", "when should ",
             "how does ", "pros and cons ", "time complexity ", "define ", "meaning of ",
         )
         if any(lower.startswith(p) for p in conceptual_starts):
@@ -1170,6 +1171,59 @@ class CompatibilityExtractor:
             return DimensionValue(status=MetadataStatus.UNKNOWN, value=None)
         if len(sql_join_types) == 1:
             items.append(ConstraintItem(key="sql_join_type", operator="equals", value=sql_join_types[0]))
+
+        # 7. Sort ordering direction (ascending/ASC vs descending/DESC)
+        has_asc = bool(
+            re.search(r"\bascending\b|\border(?:ed)?\s+by\b[^.!?\n]*?\basc\b", lower)
+            or re.search(r"\bASC\b", text)
+        )
+        has_desc = bool(
+            re.search(r"\bdescending\b|\border(?:ed)?\s+by\b[^.!?\n]*?\bdesc\b", lower)
+            or re.search(r"\bDESC\b", text)
+        )
+        if has_asc and has_desc:
+            items.append(ConstraintItem(key="sort_order", operator="equals", value="mixed"))
+        elif has_asc:
+            items.append(ConstraintItem(key="sort_order", operator="equals", value="ascending"))
+        elif has_desc:
+            items.append(ConstraintItem(key="sort_order", operator="equals", value="descending"))
+
+        # 8. Reversible symmetric transformation directions
+        inverse_ops = (
+            ("codec_direction", r"\bencod(?:e|es|ed|ing)\b", "encode", r"\bdecod(?:e|es|ed|ing)\b", "decode"),
+            ("crypto_direction", r"\bencrypt(?:s|ed|ing|ion)?\b", "encrypt", r"\bdecrypt(?:s|ed|ing|ion)?\b", "decrypt"),
+            ("compression_direction", r"(?<![\-/])\bcompress(?:es|ing)?\b", "compress", r"(?<![\-/])\bdecompress(?:es|ed|ing|ion)?\b", "decompress"),
+        )
+        for op_key, fwd_pat, fwd_val, rev_pat, rev_val in inverse_ops:
+            has_fwd = bool(re.search(fwd_pat, lower))
+            has_rev = bool(re.search(rev_pat, lower))
+            if has_fwd and has_rev:
+                items.append(ConstraintItem(key=op_key, operator="equals", value="bidirectional"))
+            elif has_fwd:
+                items.append(ConstraintItem(key=op_key, operator="equals", value=fwd_val))
+            elif has_rev:
+                items.append(ConstraintItem(key=op_key, operator="equals", value=rev_val))
+
+        # 9. Graph traversal & sorting algorithm approach distinctions
+        if re.search(r"\b(?:dfs|depth[\s\-]first)\b", lower) and not re.search(r"\b(?:bfs|breadth[\s\-]first)\b", lower):
+            items.append(ConstraintItem(key="graph_search", operator="equals", value="dfs"))
+        elif re.search(r"\b(?:bfs|breadth[\s\-]first)\b", lower) and not re.search(r"\b(?:dfs|depth[\s\-]first)\b", lower):
+            items.append(ConstraintItem(key="graph_search", operator="equals", value="bfs"))
+
+        sort_algos = [
+            name
+            for name, pat in (
+                ("quicksort", r"\bquick[\s\-]?sort\b"),
+                ("mergesort", r"\bmerge[\s\-]?sort\b"),
+                ("heapsort", r"\bheap[\s\-]?sort\b"),
+                ("bubblesort", r"\bbubble[\s\-]?sort\b"),
+            )
+            if re.search(pat, lower)
+        ]
+        if len(sort_algos) == 1:
+            items.append(ConstraintItem(key="sort_algorithm", operator="equals", value=sort_algos[0]))
+        elif len(sort_algos) > 1:
+            return DimensionValue(status=MetadataStatus.UNKNOWN, value=None)
 
         if items:
             return DimensionValue(status=MetadataStatus.KNOWN, value=items)
