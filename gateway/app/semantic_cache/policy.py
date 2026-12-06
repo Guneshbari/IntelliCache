@@ -39,6 +39,10 @@ from .context import (
     resolve_context_cache_scope,
 )
 from .evidence import EvidenceAuthority, get_default_evidence_authority
+from .quality import (
+    QualityStatus,
+    ResponseQualityAssessor,
+)
 from ..privacy import (
     CACHE_VISIBILITY_PRIVATE,
     CACHE_VISIBILITY_UNKNOWN,
@@ -142,6 +146,7 @@ class SemanticCachePolicy:
         extractor: Optional[CompatibilityExtractor] = None,
         retrieval_budget: int = 25,
         evidence_authority: Optional[EvidenceAuthority] = None,
+        quality_assessor: Optional[ResponseQualityAssessor] = None,
     ):
         self.min_similarity = float(min_similarity)
         self.min_margin = float(min_margin)
@@ -150,6 +155,7 @@ class SemanticCachePolicy:
         self.configured_model = str(configured_model).strip()
         self.extractor = extractor or CompatibilityExtractor()
         self.evidence_authority = evidence_authority or get_default_evidence_authority()
+        self.quality_assessor = quality_assessor or ResponseQualityAssessor()
         self._last_evaluation_diagnostics: Optional[Dict[str, Any]] = None
 
     def check_eligibility(self, request: GenerationRequest) -> EligibilityResult:
@@ -566,6 +572,47 @@ class SemanticCachePolicy:
                         "has_bound_signature": cand_ev.has_bound_signature(),
                     },
                 )
+
+        # Stage 3.12: Mandatory response quality policy check on serve (never blindly trust pre-3.12 or un-stamped entries)
+        if decision.is_compatible and self.quality_assessor.config.enabled:
+            active_policy_ver = self.quality_assessor.config.policy_version
+            qa_meta = meta_dict.get("quality_assurance") if isinstance(meta_dict.get("quality_assurance"), dict) else None
+            stamp_ok = bool(
+                qa_meta
+                and qa_meta.get("policy_version") == active_policy_ver
+                and qa_meta.get("status") == QualityStatus.PASS.value
+            )
+            bound_quality_ok = True
+            if cand_ev is not None and cand_ev.evidence_tier == EVIDENCE_TIER_RESPONSE_VERIFIED:
+                bound_quality_ok = bool(
+                    cand_ev.quality_policy_version == active_policy_ver
+                    and cand_ev.quality_status == QualityStatus.PASS.value
+                )
+            if not (stamp_ok and bound_quality_ok):
+                q_dec = self.quality_assessor.assess_request(
+                    request=request,
+                    response_text=candidate.cached_response or "",
+                    request_metadata=req_meta,
+                )
+                if not q_dec.should_admit(self.quality_assessor.config.fail_closed_on_uncertain):
+                    if q_dec.status == QualityStatus.REJECT:
+                        q_compat_status = CompatibilityStatus.INCOMPATIBLE
+                        q_compat_code = CompatibilityReasonCode.QUALITY_POLICY_REJECTED
+                    else:
+                        q_compat_status = CompatibilityStatus.UNCERTAIN
+                        q_compat_code = CompatibilityReasonCode.QUALITY_POLICY_UNCERTAIN
+                    return CompatibilityDecision(
+                        status=q_compat_status,
+                        reason_code=q_compat_code,
+                        message=f"{q_compat_code}: Candidate blocked by response quality policy ({q_dec.reason_code.value}): {q_dec.message}",
+                        dimension="response_quality",
+                        evidence={
+                            "quality_reason_code": q_dec.reason_code.value,
+                            "quality_status": q_dec.status.value,
+                            "policy_version": q_dec.policy_version,
+                            "legacy_quality_revalidated": True,
+                        },
+                    )
 
         return decision
 

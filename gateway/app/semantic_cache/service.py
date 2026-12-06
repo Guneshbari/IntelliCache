@@ -34,6 +34,12 @@ from .contracts import (
 from .evidence import EvidenceAuthority, get_default_evidence_authority
 from .interfaces import BaseSemanticCache
 from .policy import SemanticCachePolicy
+from .quality import (
+    QualityReasonCode,
+    QualityStatus,
+    ResponseQualityAssessor,
+    ResponseQualityDecision,
+)
 from .verification import ResponseArtifactVerifier
 from ..core.contracts import (
     CACHE_VISIBILITY_PRIVATE,
@@ -72,6 +78,7 @@ class SemanticCacheService(BaseSemanticCache):
         verifier: Optional[ResponseArtifactVerifier] = None,
         evidence_authority: Optional[EvidenceAuthority] = None,
         sql_context_prefilter: bool = False,
+        quality_assessor: Optional[ResponseQualityAssessor] = None,
     ):
         self.embedding_provider = embedding_provider
         self.vector_store = vector_store
@@ -81,6 +88,7 @@ class SemanticCacheService(BaseSemanticCache):
         self.metrics_collector = metrics_collector
         self.diagnostics_hook = diagnostics_hook
         self.verifier = verifier or ResponseArtifactVerifier()
+        self.quality_assessor = quality_assessor or getattr(policy, "quality_assessor", None) or ResponseQualityAssessor()
         self.evidence_authority = (
             evidence_authority
             or getattr(policy, "evidence_authority", None)
@@ -475,6 +483,12 @@ class SemanticCacheService(BaseSemanticCache):
                     ):
                         self.stats.evidence_validation_rejections += 1
                         collector.record_evidence_validation_rejection(ns)
+                    elif r_code in (
+                        CompatibilityReasonCode.QUALITY_POLICY_REJECTED.value,
+                        CompatibilityReasonCode.QUALITY_POLICY_UNCERTAIN.value,
+                    ):
+                        self.stats.quality_serving_blocked += 1
+                        collector.record_quality_serving_blocked(ns, reason_code=r_code)
 
             logger.debug("Semantic lookup miss: %s", rejection_reason)
             diag_payload: Dict[str, Any] = {
@@ -585,7 +599,11 @@ class SemanticCacheService(BaseSemanticCache):
         return admitted
 
     async def index_with_decision(
-        self, request: GenerationRequest, result: GenerationResult
+        self,
+        request: GenerationRequest,
+        result: GenerationResult,
+        *,
+        precomputed_quality: Optional[ResponseQualityDecision] = None,
     ) -> Tuple[bool, Optional[AdmissionDecision]]:
         """
         Verifies and conditionally indexes an upstream generation result, returning a
@@ -597,10 +615,18 @@ class SemanticCacheService(BaseSemanticCache):
         if inst_override or cls_override:
             admitted = await self.index(request, result)
             return bool(admitted), getattr(self, "last_admission_decision", None)
-        return await self._index_with_decision_impl(request, result)
+        return await self._index_with_decision_impl(
+            request,
+            result,
+            precomputed_quality=precomputed_quality,
+        )
 
     async def _index_with_decision_impl(
-        self, request: GenerationRequest, result: GenerationResult
+        self,
+        request: GenerationRequest,
+        result: GenerationResult,
+        *,
+        precomputed_quality: Optional[ResponseQualityDecision] = None,
     ) -> Tuple[bool, Optional[AdmissionDecision]]:
         """
         Core request-local indexing implementation. Also updates `self.last_admission_decision`
@@ -798,6 +824,7 @@ class SemanticCacheService(BaseSemanticCache):
                 reason_code=adm_code,
                 message=verification.message,
                 verification=verification,
+                quality_decision=precomputed_quality,
                 diagnostics={"verification_latency_ms": round(verify_lat_ms, 3)},
             )
             self.last_admission_decision = decision
@@ -806,6 +833,66 @@ class SemanticCacheService(BaseSemanticCache):
                 adm_status.value,
                 verification.reason_code.value,
                 verification.message,
+            )
+            return False, decision
+
+        # 1b. Evaluate intrinsic response quality & security (reuse precomputed result from IntelliCacheCore if present)
+        quality_decision = precomputed_quality
+        if quality_decision is None:
+            quality_decision = self.quality_assessor.assess(
+                query_text=query_text,
+                response_text=result.text,
+                request_metadata=base_meta,
+                finish_reason=getattr(result, "finish_reason", None),
+                completion_tokens=int(completion_toks),
+                request_max_tokens=request.max_tokens,
+            )
+            if quality_decision.reason_code != QualityReasonCode.QUALITY_DISABLED_ROLLBACK:
+                collector.record_quality_outcome(
+                    ns,
+                    status=quality_decision.status.value,
+                    reason_code=quality_decision.reason_code.value,
+                    latency_ms=quality_decision.latency_ms,
+                )
+                if quality_decision.status == QualityStatus.PASS:
+                    self.stats.quality_checks_passed += 1
+                elif quality_decision.status == QualityStatus.REJECT:
+                    self.stats.quality_checks_rejected += 1
+                elif quality_decision.status == QualityStatus.UNCERTAIN:
+                    self.stats.quality_checks_uncertain += 1
+
+        if not quality_decision.should_admit(self.quality_assessor.config.fail_closed_on_uncertain):
+            self.stats.semantic_admission_rejections += 1
+            if quality_decision.status == QualityStatus.REJECT:
+                self.stats.admission_rejected += 1
+                adm_status = AdmissionStatus.REJECT
+                adm_code = CompatibilityReasonCode.ADMISSION_REJECTED_QUALITY
+            else:
+                self.stats.admission_uncertain += 1
+                adm_status = AdmissionStatus.UNCERTAIN
+                adm_code = CompatibilityReasonCode.ADMISSION_UNCERTAIN_QUALITY
+            collector.record_admission_outcome(ns, adm_status.value)
+            collector.record_semantic_admission_outcome(ns, accepted=False)
+            decision = AdmissionDecision(
+                status=adm_status,
+                reason_code=adm_code,
+                message=f"{quality_decision.reason_code.value}: {quality_decision.message}",
+                verification=verification,
+                quality_decision=quality_decision,
+                diagnostics={
+                    "verification_latency_ms": round(verify_lat_ms, 3),
+                    "quality_latency_ms": round(quality_decision.latency_ms, 3),
+                    "quality_reason_code": quality_decision.reason_code.value,
+                    "quality_status": quality_decision.status.value,
+                    "quality_policy_version": quality_decision.policy_version,
+                },
+            )
+            self.last_admission_decision = decision
+            logger.info(
+                "Semantic cache quality admission blocked (%s / %s): %s",
+                adm_status.value,
+                quality_decision.reason_code.value,
+                quality_decision.message,
             )
             return False, decision
 
@@ -832,6 +919,8 @@ class SemanticCacheService(BaseSemanticCache):
                 context_independent=is_ctx_independent,
                 visibility=req_vis,
                 owner_principal_id=owner_to_bind,
+                quality_policy_version=quality_decision.policy_version,
+                quality_status=quality_decision.status.value,
             )
             verified_meta_obj = SemanticCompatibilityMetadata(
                 schema_version=base_meta.schema_version,
@@ -848,6 +937,7 @@ class SemanticCacheService(BaseSemanticCache):
             meta["variant_key"] = variant_key
             meta["truncation_status"] = verification.truncation_status.value
             meta["admission_status"] = AdmissionStatus.ADMIT.value
+            meta["quality_assurance"] = quality_decision.to_metadata_stamp()
             meta["source_conversation_digest"] = compute_source_conversation_digest(request)
         except Exception as exc:
             self.stats.indexing_failures += 1
@@ -932,8 +1022,12 @@ class SemanticCacheService(BaseSemanticCache):
                 message="Verified response artifact admitted into semantic cache.",
                 variant_key=variant_key,
                 verification=verification,
+                quality_decision=quality_decision,
                 diagnostics={
                     "verification_latency_ms": round(verify_lat_ms, 3),
+                    "quality_latency_ms": round(quality_decision.latency_ms, 3),
+                    "quality_reason_code": quality_decision.reason_code.value,
+                    "quality_status": quality_decision.status.value,
                     "total_admission_indexing_latency_ms": round(idx_lat_ms, 3),
                 },
             )
@@ -1011,6 +1105,10 @@ class SemanticCacheService(BaseSemanticCache):
             "semantic_admission_successes": s.semantic_admission_successes,
             "semantic_admission_rejections": s.semantic_admission_rejections,
             "semantic_fallbacks": s.semantic_fallbacks,
+            "quality_checks_passed": s.quality_checks_passed,
+            "quality_checks_rejected": s.quality_checks_rejected,
+            "quality_checks_uncertain": s.quality_checks_uncertain,
+            "quality_serving_blocked": s.quality_serving_blocked,
         }
 
     async def close(self) -> None:

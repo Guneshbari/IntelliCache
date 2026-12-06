@@ -155,6 +155,11 @@ class _NamespaceData:
         self.semantic_admission_successes = 0
         self.semantic_admission_rejections = 0
         self.semantic_fallbacks = 0
+        self.quality_checks_passed = 0
+        self.quality_checks_rejected = 0
+        self.quality_checks_uncertain = 0
+        self.quality_serving_blocked = 0
+        self.quality_rejection_reasons: Dict[str, int] = {}
 
         # Shadow Evaluation Diagnostics (Stage 3.3)
         self.shadow_requests_total = 0
@@ -215,6 +220,7 @@ class _NamespaceData:
             "distributed_singleflight_wait_latency_ms": deque(maxlen=max_samples),
             "distributed_singleflight_database_latency_ms": deque(maxlen=max_samples),
             "distributed_singleflight_cleanup_latency_ms": deque(maxlen=max_samples),
+            "quality_check_latency_ms": deque(maxlen=max_samples),
         }
 
     def record_request(self, stream: bool = False, bypass: bool = False) -> None:
@@ -472,6 +478,33 @@ class _NamespaceData:
     def record_semantic_fallback(self) -> None:
         with self.lock:
             self.semantic_fallbacks += 1
+
+    def record_quality_outcome(
+        self,
+        status: str,
+        reason_code: Optional[str] = None,
+        latency_ms: Optional[float] = None,
+    ) -> None:
+        norm = str(status or "").strip().upper()
+        with self.lock:
+            if norm == "PASS":
+                self.quality_checks_passed += 1
+            elif norm == "REJECT":
+                self.quality_checks_rejected += 1
+            elif norm == "UNCERTAIN":
+                self.quality_checks_uncertain += 1
+            if norm in ("REJECT", "UNCERTAIN") and reason_code:
+                key = str(reason_code)
+                self.quality_rejection_reasons[key] = self.quality_rejection_reasons.get(key, 0) + 1
+            if latency_ms is not None:
+                self.latency_samples["quality_check_latency_ms"].append(max(0.0, float(latency_ms)))
+
+    def record_quality_serving_blocked(self, reason_code: Optional[str] = None) -> None:
+        with self.lock:
+            self.quality_serving_blocked += 1
+            if reason_code:
+                key = str(reason_code)
+                self.quality_rejection_reasons[key] = self.quality_rejection_reasons.get(key, 0) + 1
 
     def record_provider_attempt(self) -> None:
         with self.lock:
@@ -745,6 +778,11 @@ class _NamespaceData:
                 semantic_admission_successes=self.semantic_admission_successes,
                 semantic_admission_rejections=self.semantic_admission_rejections,
                 semantic_fallbacks=self.semantic_fallbacks,
+                quality_checks_passed=self.quality_checks_passed,
+                quality_checks_rejected=self.quality_checks_rejected,
+                quality_checks_uncertain=self.quality_checks_uncertain,
+                quality_serving_blocked=self.quality_serving_blocked,
+                quality_rejection_reasons=dict(self.quality_rejection_reasons),
             )
 
             shadow = ShadowMetrics(
@@ -838,6 +876,7 @@ class _NamespaceData:
                 distributed_singleflight_wait_latency_ms=compute_latency_summary(list(self.latency_samples["distributed_singleflight_wait_latency_ms"])),
                 distributed_singleflight_database_latency_ms=compute_latency_summary(list(self.latency_samples["distributed_singleflight_database_latency_ms"])),
                 distributed_singleflight_cleanup_latency_ms=compute_latency_summary(list(self.latency_samples["distributed_singleflight_cleanup_latency_ms"])),
+                quality_check_latency_ms=compute_latency_summary(list(self.latency_samples["quality_check_latency_ms"])),
             )
 
             notes = {
@@ -1347,6 +1386,26 @@ class RuntimeMetricsCollector:
         except Exception as e:
             logger.debug("Metrics record_semantic_fallback failed: %s", e)
 
+    def record_quality_outcome(
+        self,
+        namespace: str,
+        status: str,
+        reason_code: Optional[str] = None,
+        latency_ms: Optional[float] = None,
+    ) -> None:
+        try:
+            ns_data = self.get_or_create_namespace(namespace)
+            ns_data.record_quality_outcome(status=status, reason_code=reason_code, latency_ms=latency_ms)
+        except Exception as e:
+            logger.debug("Metrics record_quality_outcome failed: %s", e)
+
+    def record_quality_serving_blocked(self, namespace: str, reason_code: Optional[str] = None) -> None:
+        try:
+            ns_data = self.get_or_create_namespace(namespace)
+            ns_data.record_quality_serving_blocked(reason_code=reason_code)
+        except Exception as e:
+            logger.debug("Metrics record_quality_serving_blocked failed: %s", e)
+
     def record_provider_attempt(self, namespace: str) -> None:
         try:
             ns_data = self.get_or_create_namespace(namespace)
@@ -1500,6 +1559,7 @@ class RuntimeMetricsCollector:
             "distributed_singleflight_wait_latency_ms": [],
             "distributed_singleflight_database_latency_ms": [],
             "distributed_singleflight_cleanup_latency_ms": [],
+            "quality_check_latency_ms": [],
         }
 
         for snap in ns_snapshots.values():
@@ -1589,6 +1649,12 @@ class RuntimeMetricsCollector:
             agg_sem.semantic_admission_successes += s.semantic_admission_successes
             agg_sem.semantic_admission_rejections += s.semantic_admission_rejections
             agg_sem.semantic_fallbacks += s.semantic_fallbacks
+            agg_sem.quality_checks_passed += s.quality_checks_passed
+            agg_sem.quality_checks_rejected += s.quality_checks_rejected
+            agg_sem.quality_checks_uncertain += s.quality_checks_uncertain
+            agg_sem.quality_serving_blocked += s.quality_serving_blocked
+            for qcode, qcnt in s.quality_rejection_reasons.items():
+                agg_sem.quality_rejection_reasons[qcode] = agg_sem.quality_rejection_reasons.get(qcode, 0) + qcnt
 
             sh = snap.shadow
             agg_shadow.shadow_requests_total += sh.shadow_requests_total
@@ -1685,6 +1751,7 @@ class RuntimeMetricsCollector:
             distributed_singleflight_wait_latency_ms=compute_latency_summary(merged_samples["distributed_singleflight_wait_latency_ms"]),
             distributed_singleflight_database_latency_ms=compute_latency_summary(merged_samples["distributed_singleflight_database_latency_ms"]),
             distributed_singleflight_cleanup_latency_ms=compute_latency_summary(merged_samples["distributed_singleflight_cleanup_latency_ms"]),
+            quality_check_latency_ms=compute_latency_summary(merged_samples["quality_check_latency_ms"]),
         )
 
         aggregate_snapshot = NamespaceMetricsSnapshot(

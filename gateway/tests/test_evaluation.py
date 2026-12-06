@@ -1760,9 +1760,9 @@ class TestRealFastEmbedPgvectorIntegration(unittest.IsolatedAsyncioTestCase):
         )
 
         # 1. Populate exact cache and vector store with an initial Rust candidate
-        fp_rust = "fp_rust_binsearch_384"
-        query_rust_orig = "How do I implement binary search in Rust?"
-        resp_rust = "pub fn binary_search<T: Ord>(slice: &[T], target: &T) -> Option<usize> { ... }"
+        fp_rust = "fp_rust_reverse_384"
+        query_rust_orig = "How do I reverse a string in Rust?"
+        resp_rust = "pub fn reverse_str(input: &str) -> String { input.chars().rev().collect() }"
 
         req_rust = GenerationRequest(
             messages=[ChatMessage(role="user", content=query_rust_orig)],
@@ -1796,7 +1796,7 @@ class TestRealFastEmbedPgvectorIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(indexed, "Real FastEmbed embedding and PostgreSQL upsert should succeed")
 
         # 2. Query with semantically equivalent paraphrase in Rust
-        query_rust_search = "How to write a binary search algorithm in Rust?"
+        query_rust_search = "How to write a string reversal function in Rust?"
         req_search = GenerationRequest(
             messages=[ChatMessage(role="user", content=query_rust_search)],
             model="llama-3",
@@ -1812,7 +1812,7 @@ class TestRealFastEmbedPgvectorIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertLess(lookup_hit.distance, 0.15)
 
         # 3. Query with semantically close query but for a DIFFERENT language (Python)
-        query_py_search = "How to write a binary search algorithm in Python?"
+        query_py_search = "How to write a string reversal function in Python?"
         req_incompat = GenerationRequest(
             messages=[ChatMessage(role="user", content=query_py_search)],
             model="llama-3",

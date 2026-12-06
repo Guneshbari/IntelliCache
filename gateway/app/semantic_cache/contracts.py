@@ -122,6 +122,11 @@ class CompatibilityReasonCode(str, Enum):
     ADMISSION_REJECTED_CONTEXT_UNCERTAIN = "ADMISSION_REJECTED_CONTEXT_UNCERTAIN"
     ADMISSION_REJECTED_CONTEXT_PRIVACY = "ADMISSION_REJECTED_CONTEXT_PRIVACY"
     TENANT_SHARED_AUTH_REJECTED = "TENANT_SHARED_AUTH_REJECTED"
+    # Stage 3.12: Response quality and security admission/serving codes
+    ADMISSION_REJECTED_QUALITY = "ADMISSION_REJECTED_QUALITY"
+    ADMISSION_UNCERTAIN_QUALITY = "ADMISSION_UNCERTAIN_QUALITY"
+    QUALITY_POLICY_REJECTED = "QUALITY_POLICY_REJECTED"
+    QUALITY_POLICY_UNCERTAIN = "QUALITY_POLICY_UNCERTAIN"
 
     def __str__(self) -> str:
         return self.value
@@ -580,6 +585,8 @@ class CompatibilityEvidence:
     signing_key_id: Optional[str] = None
     visibility: Optional[str] = None
     owner_principal_id: Optional[str] = None
+    quality_policy_version: Optional[str] = None
+    quality_status: Optional[str] = None
     _authority_minted: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -638,13 +645,15 @@ class CompatibilityEvidence:
             "signing_key_id",
             "visibility",
             "owner_principal_id",
+            "quality_policy_version",
+            "quality_status",
         ):
             val = getattr(self, opt_field)
             if val is not None:
                 if not isinstance(val, str) or not val.strip():
                     raise ValueError(f"CompatibilityEvidence '{opt_field}' must be None or a non-empty string.")
                 norm_val = val.strip()
-                if opt_field not in ("verifier_version", "owner_principal_id"):
+                if opt_field not in ("verifier_version", "owner_principal_id", "quality_policy_version", "quality_status"):
                     norm_val = norm_val.lower()
                 object.__setattr__(self, opt_field, norm_val)
 
@@ -757,6 +766,10 @@ class CompatibilityEvidence:
             payload["visibility"] = self.visibility
         if self.owner_principal_id is not None:
             payload["owner_principal_id"] = self.owner_principal_id
+        if self.quality_policy_version is not None:
+            payload["quality_policy_version"] = self.quality_policy_version
+        if self.quality_status is not None:
+            payload["quality_status"] = self.quality_status
         return payload
 
     @classmethod
@@ -791,6 +804,8 @@ class CompatibilityEvidence:
             signing_key_id=data.get("signing_key_id"),
             visibility=data.get("visibility"),
             owner_principal_id=data.get("owner_principal_id"),
+            quality_policy_version=data.get("quality_policy_version"),
+            quality_status=data.get("quality_status"),
             _authority_minted=False,
         )
 
@@ -1179,6 +1194,7 @@ class AdmissionDecision:
     message: str
     variant_key: Optional[str] = None
     verification: Optional[ResponseVerificationResult] = None
+    quality_decision: Optional[Any] = None
     diagnostics: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -1199,6 +1215,7 @@ class AdmissionDecision:
             "message": self.message,
             "variant_key": self.variant_key,
             "verification": self.verification.to_dict() if self.verification else None,
+            "quality_decision": self.quality_decision.to_dict() if self.quality_decision and hasattr(self.quality_decision, "to_dict") else None,
             "diagnostics": dict(self.diagnostics),
         }
 
@@ -1358,6 +1375,10 @@ class SemanticCacheStats:
     semantic_admission_successes: int = 0
     semantic_admission_rejections: int = 0
     semantic_fallbacks: int = 0
+    quality_checks_passed: int = 0
+    quality_checks_rejected: int = 0
+    quality_checks_uncertain: int = 0
+    quality_serving_blocked: int = 0
 
     def to_dict(self) -> Dict[str, int]:
         return {
@@ -1401,4 +1422,8 @@ class SemanticCacheStats:
             "semantic_admission_successes": self.semantic_admission_successes,
             "semantic_admission_rejections": self.semantic_admission_rejections,
             "semantic_fallbacks": self.semantic_fallbacks,
+            "quality_checks_passed": self.quality_checks_passed,
+            "quality_checks_rejected": self.quality_checks_rejected,
+            "quality_checks_uncertain": self.quality_checks_uncertain,
+            "quality_serving_blocked": self.quality_serving_blocked,
         }

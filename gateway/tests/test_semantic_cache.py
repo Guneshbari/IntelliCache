@@ -418,7 +418,22 @@ class TestCoreSemanticCachePipeline(unittest.IsolatedAsyncioTestCase):
         from app.metrics import get_metrics_collector
         get_metrics_collector().reset()
         self.cache = ExactCache()
-        self.mock_provider = MockLLMProvider("Live Generated LLM Response")
+        self._live_binary_search = (
+            "```python\n"
+            "def binary_search(nums: list[int], target: int) -> int:\n"
+            "    lo, hi = 0, len(nums) - 1\n"
+            "    while lo <= hi:\n"
+            "        mid = (lo + hi) // 2\n"
+            "        if nums[mid] == target:\n"
+            "            return mid\n"
+            "        if nums[mid] < target:\n"
+            "            lo = mid + 1\n"
+            "        else:\n"
+            "            hi = mid - 1\n"
+            "    return -1\n"
+            "```"
+        )
+        self.mock_provider = MockLLMProvider(self._live_binary_search)
         self.mock_embedder = MockEmbeddingProvider(default_dim=768)
 
         # In-memory vector store mock
@@ -468,12 +483,27 @@ class TestCoreSemanticCachePipeline(unittest.IsolatedAsyncioTestCase):
             max_tokens=self.eligible_request.max_tokens,
             provider=self.eligible_request.provider,
         )
-        await self.cache.set(fp, CacheEntry(response="Exact Cached Text", model="llama-3", usage=UsageMetrics(), latency_ms=5.0, visibility="tenant_shared"))
+        exact_binary_search = (
+            "```python\n"
+            "def binary_search(arr, x):\n"
+            "    left, right = 0, len(arr) - 1\n"
+            "    while left <= right:\n"
+            "        mid = (left + right) // 2\n"
+            "        if arr[mid] == x:\n"
+            "            return mid\n"
+            "        if arr[mid] < x:\n"
+            "            left = mid + 1\n"
+            "        else:\n"
+            "            right = mid - 1\n"
+            "    return -1\n"
+            "```"
+        )
+        await self.cache.set(fp, CacheEntry(response=exact_binary_search, model="llama-3", usage=UsageMetrics(), latency_ms=5.0, visibility="tenant_shared"))
 
         result = await self.core.execute_query(self.eligible_request, self.mock_provider)
         self.assertTrue(result.cached)
         self.assertEqual(result.cache_type, "exact")
-        self.assertEqual(result.text, "Exact Cached Text")
+        self.assertEqual(result.text, exact_binary_search)
         self.assertEqual(len(self.mock_provider.generate_calls), 0)
         self.assertEqual(len(self.mock_embedder.embed_calls), 0)
 
@@ -482,6 +512,21 @@ class TestCoreSemanticCachePipeline(unittest.IsolatedAsyncioTestCase):
         meta = self.core.semantic_cache.policy.extractor.extract_from_text(
             "How to do binary search in Python?", "groq", "llama-3", 0.7, None, "nomic-embed-text"
         ).to_dict()
+        sem_binary_search = (
+            "```python\n"
+            "def binary_search(nums, target):\n"
+            "    lo, hi = 0, len(nums) - 1\n"
+            "    while lo <= hi:\n"
+            "        mid = lo + (hi - lo) // 2\n"
+            "        if nums[mid] == target:\n"
+            "            return mid\n"
+            "        if nums[mid] < target:\n"
+            "            lo = mid + 1\n"
+            "        else:\n"
+            "            hi = mid - 1\n"
+            "    return -1\n"
+            "```"
+        )
         cand = VectorSearchResult(
             cache_namespace="default",
             fingerprint="fp_semantic_source",
@@ -489,7 +534,7 @@ class TestCoreSemanticCachePipeline(unittest.IsolatedAsyncioTestCase):
             model="nomic-embed-text",
             distance=0.03,
             similarity=0.97,
-            cached_response="Semantic Cached Answer",
+            cached_response=sem_binary_search,
             metadata=meta,
             visibility="tenant_shared",
         )
@@ -498,7 +543,7 @@ class TestCoreSemanticCachePipeline(unittest.IsolatedAsyncioTestCase):
         result = await self.core.execute_query(self.eligible_request, self.mock_provider)
         self.assertTrue(result.cached)
         self.assertEqual(result.cache_type, "semantic")
-        self.assertEqual(result.text, "Semantic Cached Answer")
+        self.assertEqual(result.text, sem_binary_search)
         self.assertEqual(len(self.mock_provider.generate_calls), 0)
 
         # Semantic hits are not recursively indexed under a new fingerprint
@@ -516,7 +561,7 @@ class TestCoreSemanticCachePipeline(unittest.IsolatedAsyncioTestCase):
         result = await self.core.execute_query(self.eligible_request, self.mock_provider)
         self.assertFalse(result.cached)
         self.assertEqual(result.cache_type, "none")
-        self.assertEqual(result.text, "Live Generated LLM Response")
+        self.assertEqual(result.text, self._live_binary_search)
         self.assertEqual(len(self.mock_provider.generate_calls), 1)
 
         # Verify vector store upsert was called with indexed result
@@ -547,7 +592,7 @@ class TestCoreSemanticCachePipeline(unittest.IsolatedAsyncioTestCase):
         self.mock_vector_store.upsert.side_effect = VectorStoreError("DB insert failed")
 
         result = await self.core.execute_query(self.eligible_request, self.mock_provider)
-        self.assertEqual(result.text, "Live Generated LLM Response")
+        self.assertEqual(result.text, self._live_binary_search)
         self.assertEqual(result.cache_type, "none")
 
         stats = self.semantic_service.get_stats()
@@ -561,7 +606,7 @@ class TestCoreSemanticCachePipeline(unittest.IsolatedAsyncioTestCase):
         self.semantic_service.embedding_provider = failing_embedder
 
         result = await self.core.execute_query(self.eligible_request, self.mock_provider)
-        self.assertEqual(result.text, "Live Generated LLM Response")
+        self.assertEqual(result.text, self._live_binary_search)
         self.assertEqual(len(self.mock_provider.generate_calls), 1)
 
         stats = self.semantic_service.get_stats()
@@ -572,7 +617,7 @@ class TestCoreSemanticCachePipeline(unittest.IsolatedAsyncioTestCase):
         self.mock_vector_store.search.side_effect = VectorStoreError("Connection refused")
 
         result = await self.core.execute_query(self.eligible_request, self.mock_provider)
-        self.assertEqual(result.text, "Live Generated LLM Response")
+        self.assertEqual(result.text, self._live_binary_search)
         self.assertEqual(len(self.mock_provider.generate_calls), 1)
 
         stats = self.semantic_service.get_stats()
@@ -583,6 +628,21 @@ class TestCoreSemanticCachePipeline(unittest.IsolatedAsyncioTestCase):
         meta = self.core.semantic_cache.policy.extractor.extract_from_text(
             "How to do binary search in Python?", "groq", "llama-3", 0.7, None, "nomic-embed-text"
         ).to_dict()
+        shared_binary_search = (
+            "```python\n"
+            "def binary_search(nums: list[int], target: int) -> int:\n"
+            "    left, right = 0, len(nums) - 1\n"
+            "    while left <= right:\n"
+            "        mid = (left + right) // 2\n"
+            "        if nums[mid] == target:\n"
+            "            return mid\n"
+            "        if nums[mid] < target:\n"
+            "            left = mid + 1\n"
+            "        else:\n"
+            "            right = mid - 1\n"
+            "    return -1\n"
+            "```"
+        )
         cand = VectorSearchResult(
             cache_namespace="default",
             fingerprint="fp_shared",
@@ -590,7 +650,7 @@ class TestCoreSemanticCachePipeline(unittest.IsolatedAsyncioTestCase):
             model="nomic-embed-text",
             distance=0.01,
             similarity=0.99,
-            cached_response="Shared Semantic Hit",
+            cached_response=shared_binary_search,
             visibility="tenant_shared",
             metadata=meta,
         )
@@ -602,8 +662,8 @@ class TestCoreSemanticCachePipeline(unittest.IsolatedAsyncioTestCase):
             self.core.execute_query(self.eligible_request, self.mock_provider),
         )
 
-        self.assertEqual(res1.text, "Shared Semantic Hit")
-        self.assertEqual(res2.text, "Shared Semantic Hit")
+        self.assertEqual(res1.text, shared_binary_search)
+        self.assertEqual(res2.text, shared_binary_search)
         self.assertEqual(res1.cache_type, "semantic")
         self.assertEqual(res2.cache_type, "semantic")
         self.assertEqual(len(self.mock_provider.generate_calls), 0)
@@ -728,7 +788,14 @@ class TestPostgresSemanticCacheIntegration(unittest.IsolatedAsyncioTestCase):
                 semantic_cache=self.semantic_service,
                 semantic_serving_controller=SemanticServingController(initial_enabled=True),
             )
-            self.mock_provider = MockLLMProvider("def quicksort(arr): ...")
+            self._quicksort_impl = (
+                "def quicksort(arr):\n"
+                "    if len(arr) <= 1:\n"
+                "        return arr\n"
+                "    pivot = arr[0]\n"
+                "    return quicksort([x for x in arr[1:] if x < pivot]) + [pivot] + quicksort([x for x in arr[1:] if x >= pivot])"
+            )
+            self.mock_provider = MockLLMProvider(self._quicksort_impl)
         except Exception as e:
             if self.is_explicit_url:
                 self.fail(f"Integration setup failed for explicit URL ({safe_url}): {e}")
@@ -784,7 +851,7 @@ class TestPostgresSemanticCacheIntegration(unittest.IsolatedAsyncioTestCase):
         res3 = await self.core.execute_query(req_b, self.mock_provider)
         self.assertTrue(res3.cached)
         self.assertEqual(res3.cache_type, "semantic")
-        self.assertEqual(res3.text, "def quicksort(arr): ...")
+        self.assertEqual(res3.text, self._quicksort_impl)
         # Provider still called only once across all 3 queries!
         self.assertEqual(len(self.mock_provider.generate_calls), 1)
 

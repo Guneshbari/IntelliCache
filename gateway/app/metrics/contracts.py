@@ -97,6 +97,11 @@ class SemanticMetrics(BaseModel):
     semantic_admission_successes: int = 0
     semantic_admission_rejections: int = 0
     semantic_fallbacks: int = 0
+    quality_checks_passed: int = 0
+    quality_checks_rejected: int = 0
+    quality_checks_uncertain: int = 0
+    quality_serving_blocked: int = 0
+    quality_rejection_reasons: Dict[str, int] = Field(default_factory=dict)
 
 
 class ShadowMetrics(BaseModel):
@@ -153,6 +158,7 @@ class LatencyMetrics(BaseModel):
     distributed_singleflight_wait_latency_ms: LatencySummary = Field(default_factory=LatencySummary)
     distributed_singleflight_database_latency_ms: LatencySummary = Field(default_factory=LatencySummary)
     distributed_singleflight_cleanup_latency_ms: LatencySummary = Field(default_factory=LatencySummary)
+    quality_check_latency_ms: LatencySummary = Field(default_factory=LatencySummary)
 
 
 class DistributedSingleFlightMetrics(BaseModel):

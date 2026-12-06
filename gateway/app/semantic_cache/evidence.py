@@ -80,6 +80,8 @@ def compute_evidence_binding_digest(
     freshness_verified: bool,
     visibility: Optional[str] = None,
     owner_principal_id: Optional[str] = None,
+    quality_policy_version: Optional[str] = None,
+    quality_status: Optional[str] = None,
 ) -> str:
     """
     Computes canonical SHA-256 binding digest over ALL security-critical compatibility dimensions,
@@ -116,6 +118,10 @@ def compute_evidence_binding_digest(
         payload["visibility"] = visibility.strip().lower()
     if owner_principal_id is not None:
         payload["owner_principal_id"] = owner_principal_id.strip()
+    if quality_policy_version is not None:
+        payload["quality_policy_version"] = quality_policy_version.strip()
+    if quality_status is not None:
+        payload["quality_status"] = quality_status.strip().upper()
     ctx_contract = getattr(metadata, "context_contract", None)
     if ctx_contract is not None:
         payload["context_contract"] = ctx_contract.to_binding_dict()
@@ -224,6 +230,8 @@ class EvidenceAuthority:
         freshness_verified: bool = False,
         visibility: Optional[str] = None,
         owner_principal_id: Optional[str] = None,
+        quality_policy_version: Optional[str] = None,
+        quality_status: Optional[str] = None,
     ) -> CompatibilityEvidence:
         """
         Mints cryptographically bound response_verified CompatibilityEvidence ONLY from a VERIFIED,
@@ -290,6 +298,8 @@ class EvidenceAuthority:
             freshness_verified=freshness_verified,
             visibility=bound_vis,
             owner_principal_id=bound_owner,
+            quality_policy_version=quality_policy_version,
+            quality_status=quality_status,
         )
         sig = self.sign_binding_digest(binding_digest)
 
@@ -315,6 +325,8 @@ class EvidenceAuthority:
             signing_key_id=self._primary_key_id,
             visibility=bound_vis,
             owner_principal_id=bound_owner,
+            quality_policy_version=quality_policy_version,
+            quality_status=quality_status,
             _authority_minted=True,
         )
 
@@ -339,6 +351,8 @@ class EvidenceAuthority:
         freshness_verified: bool = False,
         visibility: Optional[str] = None,
         owner_principal_id: Optional[str] = None,
+        quality_policy_version: Optional[str] = None,
+        quality_status: Optional[str] = None,
     ) -> CompatibilityEvidence:
         """Mints cryptographically bound curated evidence for offline/operator evaluations."""
         bound_vis: Optional[str] = None
@@ -487,6 +501,8 @@ class EvidenceAuthority:
             freshness_verified=evidence.freshness_verified,
             visibility=evidence.visibility,
             owner_principal_id=evidence.owner_principal_id,
+            quality_policy_version=evidence.quality_policy_version,
+            quality_status=evidence.quality_status,
         )
         if not hmac.compare_digest(expected_binding_digest, evidence.binding_digest):
             code = CompatibilityReasonCode.EVIDENCE_BINDING_MISMATCH

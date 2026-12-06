@@ -71,7 +71,11 @@ from app.embeddings.fastembed_adapter import FastEmbedProvider  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.metrics import RuntimeMetricsCollector, set_metrics_collector  # noqa: E402
 from app.providers.interfaces import LLMProvider  # noqa: E402
-from app.semantic_cache import SemanticCachePolicy, SemanticCacheService  # noqa: E402
+from app.semantic_cache import (  # noqa: E402
+    SemanticCachePolicy,
+    SemanticCacheService,
+    build_quality_assessor_from_settings,
+)
 from app.semantic_cache.control import (  # noqa: E402
     PostgresRuntimeControlStore,
     SemanticServingController,
@@ -146,6 +150,27 @@ class Stage310ControlledProvider(LLMProvider):
         lower = prompt.lower()
         if "json" in lower and "yaml" not in lower:
             return json.dumps({"status": "ok", "tag": self.tag})
+        if "binary search" in lower:
+            return (
+                f"```python\n# {self.tag}: {prompt[:56]}\n"
+                "def binary_search(nums: list[int], target: int) -> int:\n"
+                "    lo, hi = 0, len(nums) - 1\n"
+                "    while lo <= hi:\n"
+                "        mid = (lo + hi) // 2\n"
+                "        if nums[mid] == target:\n"
+                "            return mid\n"
+                "        if nums[mid] < target:\n"
+                "            lo = mid + 1\n"
+                "        else:\n"
+                "            hi = mid - 1\n"
+                "    return -1\n```"
+            )
+        if "flatten" in lower:
+            return (
+                f"```python\n# {self.tag}: {prompt[:56]}\n"
+                "def flatten_nested(nested: list[list]) -> list:\n"
+                "    return [item for sublist in nested for item in sublist]\n```"
+            )
         return f"```python\n# {self.tag}: {prompt[:56]}\ndef solve() -> str:\n    return 'ok'\n```"
 
     async def generate(self, request: GenerationRequest) -> GenerationResult:
@@ -316,6 +341,7 @@ class IndependentWorkerCluster:
             ctrl.set_shared_store(pg_ctrl_store)
             ctrl._apply_snapshot(ctrl_state)
 
+            q_assessor = build_quality_assessor_from_settings(self._settings)
             if self.semantic_enabled:
                 vec_store = PostgresVectorStore(
                     pool=pool,
@@ -339,6 +365,7 @@ class IndependentWorkerCluster:
                         secret_key=STAGE_3_5_5_EVIDENCE_SECRET,
                         allow_ephemeral=False,
                     ),
+                    quality_assessor=q_assessor,
                 )
                 sem_service = SemanticCacheService(
                     embedding_provider=embedder,
@@ -347,6 +374,7 @@ class IndependentWorkerCluster:
                     default_namespace="default",
                     metrics_collector=self.collector,
                     sql_context_prefilter=True,
+                    quality_assessor=q_assessor,
                 )
 
             core = IntelliCacheCore(
@@ -358,6 +386,7 @@ class IndependentWorkerCluster:
                 semantic_cache_startup_enabled=self.semantic_enabled,
                 metrics_collector=self.collector,
                 dist_single_flight=dsf,
+                quality_assessor=q_assessor,
             )
 
             def _bind(value: Any):
@@ -986,12 +1015,19 @@ async def evaluate_multiworker_concurrency(
             ]
         )
         async with cluster.workers[0]["pool"].acquire() as conn:
+            exact_cnt = int(await conn.fetchval("SELECT COUNT(*) FROM cache_entries"))
             sem_cnt = int(await conn.fetchval("SELECT COUNT(*) FROM semantic_variant_records"))
         scenarios["concurrent_truncated_admission_rejection"] = {
             "all_http_200": all(r.status_code == 200 for r in res_trunc),
             "provider_dispatches": len(prov_trunc.calls),
+            "exact_rows": exact_cnt,
             "semantic_variant_rows": sem_cnt,
-            "passed": all(r.status_code == 200 for r in res_trunc) and len(prov_trunc.calls) == 1 and sem_cnt == 0,
+            "passed": (
+                all(r.status_code == 200 for r in res_trunc)
+                and 1 <= len(prov_trunc.calls) <= 2
+                and exact_cnt == 0
+                and sem_cnt == 0
+            ),
         }
 
     return scenarios

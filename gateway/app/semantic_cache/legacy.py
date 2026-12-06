@@ -22,12 +22,13 @@ from .contracts import (
     compute_variant_key,
 )
 from .evidence import EvidenceAuthority, get_default_evidence_authority
+from .quality import QualityStatus, ResponseQualityAssessor
 from .verification import ResponseArtifactVerifier
 
 
 def _validate_table_name(table_name: str) -> str:
     clean = (table_name or "").strip()
-    if clean not in ("vector_records", "shadow_vector_records"):
+    if clean not in ("vector_records", "shadow_vector_records", "semantic_variant_records"):
         raise ValueError(f"Unsupported vector table_name '{table_name}'.")
     return clean
 
@@ -190,12 +191,30 @@ def build_migrated_record_metadata(
             updated["legacy_previous_schema_version"] = base_meta.get("schema_version")
         return "exclude", updated, ver_res.message
 
+    assessor = ResponseQualityAssessor()
+    q_res = assessor.assess(
+        query_text=query_text or "",
+        response_text=exact_response,
+        request_metadata=extracted,
+        request_max_tokens=max_tokens,
+    )
+    if not q_res.should_admit(assessor.config.fail_closed_on_uncertain):
+        updated = dict(base_meta)
+        updated["legacy_excluded"] = True
+        updated["legacy_excluded_reason"] = f"quality_{q_res.status.value.lower()}:{q_res.reason_code.value}"
+        updated["legacy_excluded_at"] = datetime.now(timezone.utc).isoformat()
+        if "schema_version" in base_meta:
+            updated["legacy_previous_schema_version"] = base_meta.get("schema_version")
+        return "exclude", updated, q_res.message
+
     evidence = auth.mint_response_verified_evidence(
         cache_namespace=cache_namespace,
         fingerprint=fingerprint,
         response_text=exact_response,
         metadata=extracted,
         verification=ver_res,
+        quality_policy_version=q_res.policy_version,
+        quality_status=q_res.status.value,
     )
     migrated = SemanticCompatibilityMetadata(
         schema_version=CURRENT_SCHEMA_VERSION,
@@ -209,6 +228,7 @@ def build_migrated_record_metadata(
     )
     payload = migrated.to_dict()
     payload["variant_key"] = compute_variant_key(migrated, schema_digest=ver_res.verified_schema_digest)
+    payload["quality_assurance"] = q_res.to_metadata_stamp()
     payload["legacy_migrated_from"] = base_meta.get("schema_version")
     payload.pop("legacy_excluded", None)
     return "upgrade_v3", payload, "Legacy record re-verified and migrated to schema v3."
@@ -414,4 +434,178 @@ class PostgresLegacyLifecycleManager:
                             rec_id,
                             meta_json,
                         )
+        return report
+
+
+@dataclass
+class QualityBackfillReport:
+    """Idempotent audit/backfill summary for existing cache_entries and vector_records under Stage 3.12 policy."""
+    dry_run: bool = False
+    policy_version: str = ""
+    exact_inspected: int = 0
+    exact_already_compliant: int = 0
+    exact_revalidated_pass: int = 0
+    exact_quarantined_or_deleted: int = 0
+    semantic_inspected: int = 0
+    semantic_already_compliant: int = 0
+    semantic_revalidated_pass: int = 0
+    semantic_excluded_or_deleted: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "dry_run": self.dry_run,
+            "policy_version": self.policy_version,
+            "exact_inspected": self.exact_inspected,
+            "exact_already_compliant": self.exact_already_compliant,
+            "exact_revalidated_pass": self.exact_revalidated_pass,
+            "exact_quarantined_or_deleted": self.exact_quarantined_or_deleted,
+            "semantic_inspected": self.semantic_inspected,
+            "semantic_already_compliant": self.semantic_already_compliant,
+            "semantic_revalidated_pass": self.semantic_revalidated_pass,
+            "semantic_excluded_or_deleted": self.semantic_excluded_or_deleted,
+        }
+
+
+class PostgresQualityLifecycleManager:
+    """
+    Safely and idempotently audits/revalidates existing exact and semantic entries
+    against Stage 3.12 ResponseQualityAssessor without dropping valid entries.
+    """
+
+    def __init__(
+        self,
+        pool: Any,
+        *,
+        assessor: Optional[ResponseQualityAssessor] = None,
+    ):
+        self.pool = pool
+        self.assessor = assessor or ResponseQualityAssessor()
+
+    async def revalidate_entries(
+        self,
+        *,
+        namespace: Optional[str] = None,
+        dry_run: bool = False,
+        delete_defective_exact: bool = True,
+    ) -> QualityBackfillReport:
+        """
+        Revalidates semantic vector rows (`semantic_variant_records` & `vector_records`)
+        and `cache_entries` against the active `ResponseQualityAssessor` policy.
+        - Passing un-stamped entries are stamped with `quality_assurance`.
+        - Defective pre-3.12 semantic rows are stamped `REJECT` + `legacy_excluded=True`.
+        - Defective exact rows are deleted (if `delete_defective_exact=True`) or stamped `REJECT`.
+        """
+        policy_ver = self.assessor.config.policy_version
+        report = QualityBackfillReport(dry_run=dry_run, policy_version=policy_ver)
+        params: List[Any] = [namespace.strip()] if namespace else []
+        where_vec = "WHERE v.cache_namespace = $1" if namespace else ""
+        where_exact = "WHERE c.cache_namespace = $1" if namespace else ""
+
+        async with self.pool.acquire() as conn:
+            # 1. Inspect/revalidate semantic rows (using joined query_text + response)
+            for table_name in ("vector_records", "semantic_variant_records"):
+                reg = await conn.fetchval("SELECT to_regclass($1)", table_name)
+                if reg is None:
+                    continue
+                rows = await conn.fetch(
+                    f"""
+                    SELECT v.id, v.query_text, v.metadata, c.response AS exact_response
+                    FROM {table_name} v
+                    LEFT JOIN cache_entries c
+                      ON v.cache_namespace = c.cache_namespace AND v.fingerprint = c.fingerprint
+                    {where_vec}
+                    ORDER BY v.id ASC
+                    """,
+                    *params,
+                )
+                sem_updates: List[Tuple[int, str]] = []
+                for row in rows:
+                    report.semantic_inspected += 1
+                    meta = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else dict(row["metadata"] or {})
+                    qa = meta.get("quality_assurance") if isinstance(meta.get("quality_assurance"), dict) else None
+                    if qa and qa.get("policy_version") == policy_ver and qa.get("status") == QualityStatus.PASS.value:
+                        report.semantic_already_compliant += 1
+                        continue
+                    resp_txt = row["exact_response"] or ""
+                    if not resp_txt.strip():
+                        report.semantic_excluded_or_deleted += 1
+                        meta["legacy_excluded"] = True
+                        meta["legacy_excluded_reason"] = "missing_exact_response_for_quality_backfill"
+                        sem_updates.append((row["id"], json.dumps(meta)))
+                        continue
+                    q_dec = self.assessor.assess(query_text=row["query_text"] or "", response_text=resp_txt)
+                    meta["quality_assurance"] = q_dec.to_metadata_stamp()
+                    if q_dec.should_admit(self.assessor.config.fail_closed_on_uncertain):
+                        report.semantic_revalidated_pass += 1
+                    else:
+                        report.semantic_excluded_or_deleted += 1
+                        meta["legacy_excluded"] = True
+                        meta["legacy_excluded_reason"] = f"quality_{q_dec.status.value.lower()}:{q_dec.reason_code.value}"
+                    sem_updates.append((row["id"], json.dumps(meta)))
+
+                if not dry_run and sem_updates:
+                    async with conn.transaction():
+                        for rec_id, meta_json in sem_updates:
+                            await conn.execute(
+                                f"UPDATE {table_name} SET metadata = $2::jsonb, updated_at = NOW() WHERE id = $1",
+                                rec_id,
+                                meta_json,
+                            )
+
+            # 2. Inspect/revalidate exact cache_entries (matching query_text via vector tables if available, else response check)
+            exact_rows = await conn.fetch(
+                f"""
+                SELECT c.id, c.cache_namespace, c.fingerprint, c.response, c.metadata,
+                       COALESCE(
+                           (SELECT v.query_text FROM semantic_variant_records v
+                            WHERE v.cache_namespace = c.cache_namespace AND v.fingerprint = c.fingerprint LIMIT 1),
+                           (SELECT v2.query_text FROM vector_records v2
+                            WHERE v2.cache_namespace = c.cache_namespace AND v2.fingerprint = c.fingerprint LIMIT 1),
+                           ''
+                       ) AS known_query
+                FROM cache_entries c
+                {where_exact}
+                ORDER BY c.id ASC
+                """,
+                *params,
+            )
+            exact_updates: List[Tuple[int, str]] = []
+            exact_deletes: List[int] = []
+            for row in exact_rows:
+                report.exact_inspected += 1
+                meta = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else dict(row["metadata"] or {})
+                qa = meta.get("quality_assurance") if isinstance(meta.get("quality_assurance"), dict) else None
+                if qa and qa.get("policy_version") == policy_ver and qa.get("status") == QualityStatus.PASS.value:
+                    report.exact_already_compliant += 1
+                    continue
+                q_dec = self.assessor.assess(
+                    query_text=row["known_query"] or "",
+                    response_text=row["response"] or "",
+                )
+                if q_dec.should_admit(self.assessor.config.fail_closed_on_uncertain):
+                    report.exact_revalidated_pass += 1
+                    meta["quality_assurance"] = q_dec.to_metadata_stamp()
+                    exact_updates.append((row["id"], json.dumps(meta)))
+                else:
+                    report.exact_quarantined_or_deleted += 1
+                    if delete_defective_exact:
+                        exact_deletes.append(row["id"])
+                    else:
+                        meta["quality_assurance"] = q_dec.to_metadata_stamp()
+                        exact_updates.append((row["id"], json.dumps(meta)))
+
+            if not dry_run and (exact_updates or exact_deletes):
+                async with conn.transaction():
+                    for rec_id, meta_json in exact_updates:
+                        await conn.execute(
+                            "UPDATE cache_entries SET metadata = $2::jsonb WHERE id = $1",
+                            rec_id,
+                            meta_json,
+                        )
+                    if exact_deletes:
+                        await conn.execute(
+                            "DELETE FROM cache_entries WHERE id = ANY($1::bigint[])",
+                            exact_deletes,
+                        )
+
         return report

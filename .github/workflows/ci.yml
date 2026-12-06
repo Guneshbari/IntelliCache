@@ -320,8 +320,10 @@ jobs:
           python scripts/evaluate_stage3_10_system.py --database-url 'postgresql://postgres:postgres@localhost:5432/intellicache_fastembed_test' --requests-per-mode 18 --output-dir /tmp/stage3_10_eval
           python -m unittest -v tests.test_stage3_11_semantic_canary
           python scripts/evaluate_stage3_11_canary.py --database-url 'postgresql://postgres:postgres@localhost:5432/intellicache_fastembed_test' --output-dir /tmp/stage3_11_eval
+          python -m unittest -v tests.test_stage3_12_quality_assurance
+          python scripts/evaluate_stage3_12_quality.py --output-dir /tmp/stage3_12_eval
 
-      - name: Upload Stage 3.2.5, 3.5.5, 3.6, 3.7, 3.7.1, 3.10, and 3.11 evaluation reports
+      - name: Upload Stage 3.2.5, 3.5.5, 3.6, 3.7, 3.7.1, 3.10, 3.11, and 3.12 evaluation reports
         uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -341,4 +343,6 @@ jobs:
             /tmp/stage3_10_eval/stage3_10_evaluation.md
             /tmp/stage3_11_eval/stage3_11_evaluation.json
             /tmp/stage3_11_eval/stage3_11_evaluation.md
+            /tmp/stage3_12_eval/stage3_12_evaluation.json
+            /tmp/stage3_12_eval/stage3_12_evaluation.md
           retention-days: 14

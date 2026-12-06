@@ -78,6 +78,7 @@ from ..providers.groq_adapter import GroqProvider
 from ..providers.interfaces import LLMProvider
 from ..semantic_cache.control import get_semantic_serving_controller
 from ..semantic_cache.interfaces import BaseSemanticCache
+from ..semantic_cache.quality import build_quality_assessor_from_settings
 from ..semantic_cache.shadow import ShadowTask
 from ..vector_store.interfaces import BaseVectorStore
 
@@ -502,6 +503,7 @@ def get_core_service(
         settings = get_settings()
     startup_enabled = bool(settings.semantic_cache_enabled)
     controller = get_semantic_serving_controller()
+    assessor = build_quality_assessor_from_settings(settings)
     if (
         _core_singleton is None
         or _core_singleton.cache is not cache
@@ -510,6 +512,7 @@ def get_core_service(
         or _core_singleton.dist_single_flight is not dist_single_flight
         or _core_singleton.cache_enabled != settings.cache_enabled
         or _core_singleton.semantic_cache_startup_enabled != startup_enabled
+        or _core_singleton.quality_assessor.config != assessor.config
     ):
         _core_singleton = IntelliCacheCore(
             cache=cache,
@@ -519,6 +522,7 @@ def get_core_service(
             semantic_serving_controller=controller,
             semantic_cache_startup_enabled=startup_enabled,
             dist_single_flight=dist_single_flight,
+            quality_assessor=assessor,
         )
     return _core_singleton
 

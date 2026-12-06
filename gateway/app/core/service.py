@@ -53,6 +53,20 @@ from ..semantic_cache.interfaces import BaseSemanticCache
 
 
 from ..semantic_cache.context import ScopeResolution, analyze_request_context, resolve_context_cache_scope
+from ..semantic_cache.contracts import (
+    AdmissionDecision,
+    AdmissionStatus,
+    CompatibilityReasonCode,
+    ResponseVerificationResult,
+    TruncationStatus,
+    VerificationStatus,
+)
+from ..semantic_cache.quality import (
+    QualityReasonCode,
+    QualityStatus,
+    ResponseQualityAssessor,
+    ResponseQualityDecision,
+)
 
 
 class IntelliCacheCore:
@@ -71,6 +85,7 @@ class IntelliCacheCore:
         semantic_serving_controller: Optional[SemanticServingController] = None,
         semantic_cache_startup_enabled: Optional[bool] = None,
         dist_single_flight: Optional[PostgresDistributedSingleFlight] = None,
+        quality_assessor: Optional[ResponseQualityAssessor] = None,
     ):
         self.cache = cache
         self.single_flight = single_flight or SingleFlightCoordinator()
@@ -83,6 +98,16 @@ class IntelliCacheCore:
             (semantic_cache is not None)
             if semantic_cache_startup_enabled is None
             else bool(semantic_cache_startup_enabled)
+        )
+        sem_assessor = getattr(semantic_cache, "quality_assessor", None)
+        self.quality_assessor = (
+            quality_assessor
+            if isinstance(quality_assessor, ResponseQualityAssessor)
+            else (
+                sem_assessor
+                if isinstance(sem_assessor, ResponseQualityAssessor)
+                else ResponseQualityAssessor()
+            )
         )
 
     def _get_collector(self) -> RuntimeMetricsCollector:
@@ -336,18 +361,139 @@ class IntelliCacheCore:
         result.cache_type = "none"
         return result
 
+    def _validate_exact_entry_quality(
+        self,
+        request: GenerationRequest,
+        cached_entry: CacheEntry,
+        ns: str,
+        collector: RuntimeMetricsCollector,
+    ) -> bool:
+        """
+        Ensures exact-cache hits cannot bypass active Stage 3.12 quality policy.
+        Entries lacking matching quality metadata undergo lazy deterministic revalidation.
+        """
+        if not self.quality_assessor.config.enabled:
+            return True
+        meta = getattr(cached_entry, "metadata", None)
+        qa = meta.get("quality_assurance") if isinstance(meta, dict) else None
+        active_ver = self.quality_assessor.config.policy_version
+        if isinstance(qa, dict) and qa.get("policy_version") == active_ver:
+            if qa.get("status") == QualityStatus.PASS.value:
+                return True
+            collector.record_quality_serving_blocked(ns, reason_code=qa.get("reason_code"))
+            return False
+
+        decision = self.quality_assessor.assess_request(
+            request=request,
+            response_text=getattr(cached_entry, "response", "") or "",
+        )
+        if decision.should_admit(self.quality_assessor.config.fail_closed_on_uncertain):
+            return True
+        collector.record_quality_serving_blocked(ns, reason_code=decision.reason_code.value)
+        logger.info(
+            "Exact cache serving blocked by quality policy (%s) for ns='%s'.",
+            decision.reason_code.value,
+            ns,
+        )
+        return False
+
+    def _assess_generated_response_quality(
+        self,
+        *,
+        request: GenerationRequest,
+        result: GenerationResult,
+        ns: str,
+        collector: RuntimeMetricsCollector,
+    ) -> tuple[ResponseQualityDecision, bool]:
+        """Evaluates upstream response quality once before exact or semantic persistence."""
+        completion_toks = getattr(getattr(result, "usage", None), "completion_tokens", 0) or 0
+        q_dec = self.quality_assessor.assess_request(
+            request=request,
+            response_text=result.text,
+            finish_reason=getattr(result, "finish_reason", None),
+            completion_tokens=int(completion_toks),
+            request_max_tokens=request.max_tokens,
+        )
+        if q_dec.reason_code != QualityReasonCode.QUALITY_DISABLED_ROLLBACK:
+            collector.record_quality_outcome(
+                ns,
+                status=q_dec.status.value,
+                reason_code=q_dec.reason_code.value,
+                latency_ms=q_dec.latency_ms,
+            )
+        result.quality_status = q_dec.status.value
+        result.quality_reason_code = q_dec.reason_code.value
+        result.quality_decision = q_dec
+
+        admit_allowed = q_dec.should_admit(self.quality_assessor.config.fail_closed_on_uncertain)
+        if not admit_allowed:
+            adm_status = (
+                AdmissionStatus.REJECT
+                if q_dec.status == QualityStatus.REJECT
+                else AdmissionStatus.UNCERTAIN
+            )
+            adm_code = (
+                CompatibilityReasonCode.ADMISSION_REJECTED_VERIFICATION
+                if q_dec.reason_code == QualityReasonCode.QUALITY_REJECTED_TRUNCATED_RESPONSE
+                else (
+                    CompatibilityReasonCode.ADMISSION_REJECTED_QUALITY
+                    if q_dec.status == QualityStatus.REJECT
+                    else CompatibilityReasonCode.ADMISSION_UNCERTAIN_QUALITY
+                )
+            )
+            trunc_ver = (
+                ResponseVerificationResult(
+                    status=VerificationStatus.FAILED,
+                    truncation_status=TruncationStatus.TRUNCATED,
+                    reason_code=CompatibilityReasonCode.VERIFICATION_FAILED_TRUNCATED,
+                    message=q_dec.message,
+                )
+                if q_dec.reason_code == QualityReasonCode.QUALITY_REJECTED_TRUNCATED_RESPONSE
+                else None
+            )
+            decision = AdmissionDecision(
+                status=adm_status,
+                reason_code=adm_code,
+                message=f"{q_dec.reason_code.value}: {q_dec.message}",
+                verification=trunc_ver,
+                quality_decision=q_dec,
+                diagnostics={
+                    "quality_latency_ms": round(q_dec.latency_ms, 3),
+                    "quality_reason_code": q_dec.reason_code.value,
+                    "quality_status": q_dec.status.value,
+                    "quality_policy_version": q_dec.policy_version,
+                },
+            )
+            result.admission_decision = decision
+            result.admission_status = adm_status.value
+            result.admission_reason_code = q_dec.reason_code.value
+            if self.semantic_cache is not None and hasattr(self.semantic_cache, "last_admission_decision"):
+                self.semantic_cache.last_admission_decision = decision
+        return q_dec, admit_allowed
+
     async def _run_semantic_indexing(
         self,
         request: GenerationRequest,
         result: GenerationResult,
         ns: str,
+        *,
+        precomputed_quality: Optional[ResponseQualityDecision] = None,
     ) -> None:
         """Indexes upstream output semantically and binds the request-local admission decision."""
         if self.semantic_cache is None or not self.semantic_cache_startup_enabled:
             return
         try:
             if hasattr(self.semantic_cache, "index_with_decision"):
-                admitted, decision = await self.semantic_cache.index_with_decision(request, result)
+                cls_method = getattr(type(self.semantic_cache), "index_with_decision", None)
+                has_custom_override = cls_method is None or cls_method.__qualname__ != "SemanticCacheService.index_with_decision"
+                if precomputed_quality is not None and not has_custom_override:
+                    admitted, decision = await self.semantic_cache.index_with_decision(
+                        request,
+                        result,
+                        precomputed_quality=precomputed_quality,
+                    )
+                else:
+                    admitted, decision = await self.semantic_cache.index_with_decision(request, result)
             else:
                 admitted = await self.semantic_cache.index(request, result)
                 decision = getattr(self.semantic_cache, "last_admission_decision", None)
@@ -442,6 +588,9 @@ class IntelliCacheCore:
         )
         if cached_entry is None:
             return miss_action, None
+
+        if not self._validate_exact_entry_quality(request, cached_entry, ns, collector):
+            return "fallback_direct", None
 
         entry_vis = getattr(cached_entry, "visibility", CACHE_VISIBILITY_UNKNOWN)
         entry_owner_id = getattr(cached_entry, "owner_principal_id", None)
@@ -798,6 +947,7 @@ class IntelliCacheCore:
         shared_future: Optional[Any] = None,
         dist_lease: Optional[DistributedLease] = None,
         dist_lease_lost: bool = False,
+        precomputed_quality: Optional[ResponseQualityDecision] = None,
     ) -> bool:
         """
         Persists exact cache entry and commits distributed SingleFlight exact outcome.
@@ -912,7 +1062,12 @@ class IntelliCacheCore:
 
         try:
             if not skip_semantic_indexing:
-                await self._run_semantic_indexing(request, result, ns)
+                await self._run_semantic_indexing(
+                    request,
+                    result,
+                    ns,
+                    precomputed_quality=precomputed_quality,
+                )
         finally:
             if not cache_write_succeeded and not cancelled and flight_key is not None and shared_future is not None:
                 await self.single_flight.release(flight_key, expected_future=shared_future)
@@ -1003,6 +1158,9 @@ class IntelliCacheCore:
                 lookup_latency_ms = (time.perf_counter() - lookup_start) * 1000.0
                 collector.record_exact_lookup(ns, latency_ms=lookup_latency_ms)
 
+                if cached_entry is not None and not self._validate_exact_entry_quality(request, cached_entry, ns, collector):
+                    cached_entry = None
+
                 if cached_entry is not None:
                     total_latency_ms = (time.perf_counter() - start_time) * 1000.0
                     latency_saved_ms = max(0.0, cached_entry.latency_ms - total_latency_ms)
@@ -1081,6 +1239,24 @@ class IntelliCacheCore:
                 raise
 
             cache_type = cached_entry.metadata.get("cache_type", "exact")
+            if cached_entry.metadata.get("admission_blocked"):
+                total_latency_ms = (time.perf_counter() - start_time) * 1000.0
+                collector.record_latency(ns, "total_request_latency_ms", total_latency_ms)
+                return GenerationResult(
+                    text=cached_entry.response,
+                    model=cached_entry.model,
+                    usage=cached_entry.usage,
+                    latency_ms=round(total_latency_ms, 2),
+                    cached=False,
+                    cache_hit_count=0,
+                    fingerprint=fingerprint,
+                    metadata=request.metadata,
+                    cache_type="none",
+                    admission_status=cached_entry.metadata.get("admission_status"),
+                    admission_reason_code=cached_entry.metadata.get("admission_reason_code"),
+                    quality_status=cached_entry.metadata.get("quality_status"),
+                    quality_reason_code=cached_entry.metadata.get("quality_reason_code"),
+                )
             entry_vis = getattr(cached_entry, "visibility", CACHE_VISIBILITY_UNKNOWN)
             entry_owner_id = getattr(cached_entry, "owner_principal_id", None)
             follower_scope_ok = bool(
@@ -1127,24 +1303,35 @@ class IntelliCacheCore:
                         collector.record_latency(ns, "total_request_latency_ms", total_latency_ms)
                         raise
 
-                    fallback_entry = CacheEntry(
-                        response=fallback_result.text,
-                        model=fallback_result.model,
-                        usage=fallback_result.usage,
-                        latency_ms=fallback_result.latency_ms,
-                        provider=request.provider,
-                        visibility=req_vis,
-                        owner_principal_id=entry_owner,
-                        metadata={"cache_type": "exact"},
-                    )
-                    await self._persist_exact_and_index_semantic(
+                    fb_q_dec, fb_admit_allowed = self._assess_generated_response_quality(
                         request=request,
                         result=fallback_result,
-                        entry=fallback_entry,
-                        exact_storage_key=exact_storage_key,
-                        collector=collector,
                         ns=ns,
+                        collector=collector,
                     )
+                    if fb_admit_allowed:
+                        fallback_entry = CacheEntry(
+                            response=fallback_result.text,
+                            model=fallback_result.model,
+                            usage=fallback_result.usage,
+                            latency_ms=fallback_result.latency_ms,
+                            provider=request.provider,
+                            visibility=req_vis,
+                            owner_principal_id=entry_owner,
+                            metadata={
+                                "cache_type": "exact",
+                                "quality_assurance": fb_q_dec.to_metadata_stamp(),
+                            },
+                        )
+                        await self._persist_exact_and_index_semantic(
+                            request=request,
+                            result=fallback_result,
+                            entry=fallback_entry,
+                            exact_storage_key=exact_storage_key,
+                            collector=collector,
+                            ns=ns,
+                            precomputed_quality=fb_q_dec,
+                        )
                     total_latency_ms = (time.perf_counter() - start_time) * 1000.0
                     collector.record_latency(ns, "total_request_latency_ms", total_latency_ms)
                     return fallback_result
@@ -1366,7 +1553,53 @@ class IntelliCacheCore:
                 fingerprint=fingerprint,
             )
 
-            # 6. Complete SingleFlight for followers IMMEDIATELY with the generated exact response
+            # 6. Shared quality assurance gate BEFORE in-process flight/cache persistence (Stage 3.12)
+            quality_decision, admit_allowed = self._assess_generated_response_quality(
+                request=request,
+                result=result,
+                ns=ns,
+                collector=collector,
+            )
+            await self._stop_renewal_task(renewal_task)
+            renewal_task = None
+            lease_lost_now = bool(lease_lost_event is not None and lease_lost_event.is_set())
+
+            if not admit_allowed:
+                # Never persist rejected/uncertain responses into exact or semantic storage,
+                # and never complete distributed SingleFlight with outcome='exact'/'semantic'.
+                if self.dist_single_flight is not None and dist_lease is not None and not lease_lost_now:
+                    dist_outcome_committed = True
+                    await self._safe_dist_complete_failure(
+                        dist_lease,
+                        failure_code=quality_decision.reason_code.value,
+                        ns=ns,
+                    )
+                blocked_entry = CacheEntry(
+                    response=result.text,
+                    model=result.model,
+                    usage=result.usage,
+                    latency_ms=result.latency_ms,
+                    provider=request.provider,
+                    visibility=req_vis,
+                    owner_principal_id=entry_owner,
+                    metadata={
+                        "cache_type": "none",
+                        "admission_blocked": True,
+                        "admission_status": result.admission_status,
+                        "admission_reason_code": result.admission_reason_code,
+                        "quality_status": result.quality_status,
+                        "quality_reason_code": result.quality_reason_code,
+                    },
+                )
+                flight_completed = True
+                await self.single_flight.complete_success(
+                    flight_key, blocked_entry, expected_future=shared_future, release=True
+                )
+                total_latency_ms = (time.perf_counter() - start_time) * 1000.0
+                collector.record_latency(ns, "total_request_latency_ms", total_latency_ms)
+                return result
+
+            # 6b. Complete SingleFlight for followers IMMEDIATELY with quality-approved entry
             entry = CacheEntry(
                 response=result.text,
                 model=result.model,
@@ -1375,11 +1608,11 @@ class IntelliCacheCore:
                 provider=request.provider,
                 visibility=req_vis,
                 owner_principal_id=entry_owner,
-                metadata={"cache_type": "exact"},
+                metadata={
+                    "cache_type": "exact",
+                    "quality_assurance": quality_decision.to_metadata_stamp(),
+                },
             )
-            await self._stop_renewal_task(renewal_task)
-            renewal_task = None
-            lease_lost_now = bool(lease_lost_event is not None and lease_lost_event.is_set())
 
             flight_completed = True
             await self.single_flight.complete_success(
@@ -1398,6 +1631,7 @@ class IntelliCacheCore:
                 shared_future=shared_future,
                 dist_lease=dist_lease,
                 dist_lease_lost=lease_lost_now,
+                precomputed_quality=quality_decision,
             )
 
             total_latency_ms = (time.perf_counter() - start_time) * 1000.0
@@ -1544,6 +1778,9 @@ class IntelliCacheCore:
                 lookup_latency_ms = (time.perf_counter() - lookup_start) * 1000.0
                 collector.record_exact_lookup(ns, latency_ms=lookup_latency_ms)
 
+                if cached_entry is not None and not self._validate_exact_entry_quality(request, cached_entry, ns, collector):
+                    cached_entry = None
+
                 if cached_entry is not None:
                     total_latency_ms = (time.perf_counter() - start_time) * 1000.0
                     latency_saved_ms = max(0.0, cached_entry.latency_ms - total_latency_ms)
@@ -1626,29 +1863,49 @@ class IntelliCacheCore:
                         collector.record_latency(ns, "total_request_latency_ms", elapsed_ms)
 
                         if stream_success and full_text.strip() and self.cache_enabled and not request.bypass_cache and can_use_exact_cache:
-                            entry = CacheEntry(
-                                response=full_text,
-                                model=chunk.model or request.model,
-                                usage=usage,
-                                latency_ms=round(elapsed_ms, 2),
-                                provider=request.provider,
-                                visibility=req_vis,
-                                owner_principal_id=entry_owner,
+                            stream_completion_toks = getattr(usage, "completion_tokens", 0) or 0
+                            stream_q_dec = self.quality_assessor.assess_request(
+                                request=request,
+                                response_text=full_text,
+                                finish_reason=getattr(chunk, "finish_reason", None),
+                                completion_tokens=int(stream_completion_toks),
+                                request_max_tokens=request.max_tokens,
                             )
-                            write_start = time.perf_counter()
-                            try:
-                                await self.cache.set(exact_storage_key, entry, namespace=ns)
-                                write_latency_ms = (time.perf_counter() - write_start) * 1000.0
-                                collector.record_latency(ns, "exact_cache_write_latency_ms", write_latency_ms)
-                            except Exception as write_err:
-                                write_latency_ms = (time.perf_counter() - write_start) * 1000.0
-                                collector.record_latency(ns, "exact_cache_write_latency_ms", write_latency_ms)
-                                collector.record_cache_write_failure(ns)
-                                logger.warning(
-                                    "Streaming exact cache write failed for namespace='%s': %s",
+                            if stream_q_dec.reason_code != QualityReasonCode.QUALITY_DISABLED_ROLLBACK:
+                                collector.record_quality_outcome(
                                     ns,
-                                    sanitize_error_message(str(write_err)),
+                                    status=stream_q_dec.status.value,
+                                    reason_code=stream_q_dec.reason_code.value,
+                                    latency_ms=stream_q_dec.latency_ms,
                                 )
+                            if stream_q_dec.should_admit(self.quality_assessor.config.fail_closed_on_uncertain):
+                                entry = CacheEntry(
+                                    response=full_text,
+                                    model=chunk.model or request.model,
+                                    usage=usage,
+                                    latency_ms=round(elapsed_ms, 2),
+                                    provider=request.provider,
+                                    visibility=req_vis,
+                                    owner_principal_id=entry_owner,
+                                    metadata={
+                                        "cache_type": "exact",
+                                        "quality_assurance": stream_q_dec.to_metadata_stamp(),
+                                    },
+                                )
+                                write_start = time.perf_counter()
+                                try:
+                                    await self.cache.set(exact_storage_key, entry, namespace=ns)
+                                    write_latency_ms = (time.perf_counter() - write_start) * 1000.0
+                                    collector.record_latency(ns, "exact_cache_write_latency_ms", write_latency_ms)
+                                except Exception as write_err:
+                                    write_latency_ms = (time.perf_counter() - write_start) * 1000.0
+                                    collector.record_latency(ns, "exact_cache_write_latency_ms", write_latency_ms)
+                                    collector.record_cache_write_failure(ns)
+                                    logger.warning(
+                                        "Streaming exact cache write failed for namespace='%s': %s",
+                                        ns,
+                                        sanitize_error_message(str(write_err)),
+                                    )
 
                         yield StreamChunk(
                             delta="",

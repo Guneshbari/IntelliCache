@@ -350,6 +350,23 @@ class Settings(BaseModel):
         default_factory=lambda: float(os.getenv("DISTRIBUTED_SINGLEFLIGHT_COMPLETION_RETENTION_SECONDS", "5.0"))
     )
 
+    # Response Quality & Security Admission Configuration (Stage 3.12)
+    response_quality_checks_enabled: bool = Field(
+        default_factory=lambda: os.getenv("RESPONSE_QUALITY_CHECKS_ENABLED", "true").lower() in ("true", "1", "yes")
+    )
+    response_quality_fail_closed_on_uncertain: bool = Field(
+        default_factory=lambda: os.getenv("RESPONSE_QUALITY_FAIL_CLOSED_ON_UNCERTAIN", "true").lower() in ("true", "1", "yes")
+    )
+    response_quality_sandbox_enabled: bool = Field(
+        default_factory=lambda: os.getenv("RESPONSE_QUALITY_SANDBOX_ENABLED", "true").lower() in ("true", "1", "yes")
+    )
+    response_quality_sandbox_timeout_seconds: float = Field(
+        default_factory=lambda: float(os.getenv("RESPONSE_QUALITY_SANDBOX_TIMEOUT_SECONDS", "1.5"))
+    )
+    response_quality_sandbox_memory_mb: int = Field(
+        default_factory=lambda: int(os.getenv("RESPONSE_QUALITY_SANDBOX_MEMORY_MB", "64"))
+    )
+
     @model_validator(mode="after")
     def validate_backends(self) -> "Settings":
         valid_cache_backends = {"memory", "postgres"}
@@ -392,6 +409,14 @@ class Settings(BaseModel):
         ):
             raise ValueError(
                 "SEMANTIC_CACHE_MAX_RETRIEVAL_CANDIDATES must be between SEMANTIC_CACHE_TOP_K and 50."
+            )
+        if not (0.1 <= float(self.response_quality_sandbox_timeout_seconds) <= 5.0):
+            raise ValueError(
+                "RESPONSE_QUALITY_SANDBOX_TIMEOUT_SECONDS must be between 0.1 and 5.0."
+            )
+        if not (16 <= int(self.response_quality_sandbox_memory_mb) <= 512):
+            raise ValueError(
+                "RESPONSE_QUALITY_SANDBOX_MEMORY_MB must be between 16 and 512."
             )
 
         return self

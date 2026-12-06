@@ -32,8 +32,10 @@ from app.metrics import (
     get_metrics_collector,
 )
 from app.semantic_cache import (
+    RESPONSE_QUALITY_POLICY_VERSION,
     SemanticCachePolicy,
     SemanticCacheService,
+    build_quality_assessor_from_settings,
     get_default_evidence_authority,
 )
 from app.semantic_cache.control import (
@@ -182,6 +184,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     shadow_embedding_provider: Optional[Any] = None
 
     try:
+        quality_assessor = build_quality_assessor_from_settings(settings)
         if settings.cache_backend == "postgres":
             if not settings.database_url:
                 raise RuntimeError("DATABASE_URL must be configured when CACHE_BACKEND='postgres'.")
@@ -260,6 +263,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                         previous_secret_keys=settings.semantic_cache_evidence_previous_secrets,
                         allow_ephemeral=False,
                     ),
+                    quality_assessor=quality_assessor,
                 )
                 semantic_cache = SemanticCacheService(
                     embedding_provider=embedding_provider,
@@ -267,6 +271,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                     policy=policy,
                     default_namespace=settings.cache_namespace,
                     sql_context_prefilter=True,
+                    quality_assessor=quality_assessor,
                 )
                 logger.info(
                     "Semantic cache initialized: dimensions=%d, model=%s, min_sim=%.2f, min_margin=%.2f, top_k=%d, sql_context_prefilter=True",
@@ -313,12 +318,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                         previous_secret_keys=settings.semantic_cache_evidence_previous_secrets,
                         allow_ephemeral=True,
                     ),
+                    quality_assessor=quality_assessor,
                 )
                 semantic_cache = SemanticCacheService(
                     embedding_provider=embedding_provider,
                     vector_store=vector_store,
                     policy=policy,
                     default_namespace=settings.cache_namespace,
+                    quality_assessor=quality_assessor,
                 )
                 logger.info(
                     "In-memory semantic cache initialized: dimensions=%d, model=%s, min_sim=%.2f, min_margin=%.2f, top_k=%d, retrieval_budget=%d",
@@ -411,6 +418,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         app.state.vector_store = vector_store
         app.state.semantic_cache = semantic_cache
         app.state.shadow_service = shadow_service
+        app.state.quality_assessor = quality_assessor
         if settings.cache_backend == "postgres" and pool is not None:
             app.state.semantic_serving_controller = await sync_semantic_serving_controller_with_postgres(
                 settings, pool
@@ -622,6 +630,12 @@ def create_app() -> FastAPI:
                 "enabled": current_settings.cache_enabled,
                 "backend": current_settings.cache_backend,
             },
+            "quality_policy": {
+                "enabled": bool(current_settings.response_quality_checks_enabled),
+                "policy_version": RESPONSE_QUALITY_POLICY_VERSION,
+                "fail_closed_on_uncertain": bool(current_settings.response_quality_fail_closed_on_uncertain),
+                "sandbox_enabled": bool(current_settings.response_quality_sandbox_enabled),
+            },
         }
 
     @app.get("/cache/stats", response_model=CacheStats, tags=["Cache"], summary="Global Cache Statistics")
@@ -710,6 +724,10 @@ def create_app() -> FastAPI:
             "semantic_admission_successes": 0,
             "semantic_admission_rejections": 0,
             "semantic_fallbacks": 0,
+            "quality_checks_passed": 0,
+            "quality_checks_rejected": 0,
+            "quality_checks_uncertain": 0,
+            "quality_serving_blocked": 0,
         }
 
     @app.get(

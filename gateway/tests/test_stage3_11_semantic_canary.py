@@ -170,7 +170,12 @@ class TestStage311PgvectorCanaryIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(pos_neg["negative"]["false_semantic_hits"], 0)
             self.assertEqual(pos_neg["negative"]["passed"], pos_neg["negative"]["total"])
             self.assertGreater(pos_neg["positive"]["served_semantic_hits"], 0)
-            self.assertGreater(pos_neg["usefulness"]["total_quality_degraded_served"], 0)
+            # Stage 3.12 enforces admission quality checks by default, so QUAL-01 & QUAL-02
+            # must be rejected at admission rather than served from semantic cache.
+            self.assertEqual(pos_neg["usefulness"]["total_quality_degraded_served"], 0)
+            for qprobe in pos_neg["usefulness"]["compatibility_vs_usefulness_probes"]:
+                self.assertEqual(qprobe["seed_admission_status"], "REJECT")
+                self.assertFalse(qprobe["served_as_compatible_semantic_hit"])
 
             thr_hnsw = await evaluate_threshold_and_hnsw(db_url, dataset, pos_neg, embedder)
             self.assertGreaterEqual(thr_hnsw["hnsw_vs_exact"]["corpus_size"], 115)

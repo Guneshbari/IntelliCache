@@ -86,6 +86,9 @@ class GenerationResult:
     admission_status: Optional[str] = None
     admission_reason_code: Optional[str] = None
     admission_decision: Optional[Any] = None
+    quality_status: Optional[str] = None
+    quality_reason_code: Optional[str] = None
+    quality_decision: Optional[Any] = None
 
 
 @dataclass
