@@ -6,6 +6,7 @@ This module MUST NOT import FastAPI or any provider-specific SDK.
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import time
 from typing import Any, AsyncGenerator, Optional
@@ -484,16 +485,21 @@ class IntelliCacheCore:
             return
         try:
             if hasattr(self.semantic_cache, "index_with_decision"):
-                cls_method = getattr(type(self.semantic_cache), "index_with_decision", None)
-                has_custom_override = cls_method is None or cls_method.__qualname__ != "SemanticCacheService.index_with_decision"
-                if precomputed_quality is not None and not has_custom_override:
-                    admitted, decision = await self.semantic_cache.index_with_decision(
+                index_fn = self.semantic_cache.index_with_decision
+                accepts_precomputed = False
+                if precomputed_quality is not None:
+                    try:
+                        accepts_precomputed = "precomputed_quality" in inspect.signature(index_fn).parameters
+                    except (TypeError, ValueError):
+                        accepts_precomputed = False
+                if accepts_precomputed:
+                    admitted, decision = await index_fn(
                         request,
                         result,
                         precomputed_quality=precomputed_quality,
                     )
                 else:
-                    admitted, decision = await self.semantic_cache.index_with_decision(request, result)
+                    admitted, decision = await index_fn(request, result)
             else:
                 admitted = await self.semantic_cache.index(request, result)
                 decision = getattr(self.semantic_cache, "last_admission_decision", None)
