@@ -198,8 +198,11 @@ class TestStage312QualityAssuranceUnit(unittest.TestCase):
             response_text="```python\ndef binary_search(nums, target):\n    return 0\n```",
             finish_reason="stop",
         )
-        self.assertEqual(dec_rb.status, QualityStatus.PASS)
+        self.assertEqual(dec_rb.status, QualityStatus.NOT_EVALUATED)
         self.assertEqual(dec_rb.reason_code, QualityReasonCode.QUALITY_DISABLED_ROLLBACK)
+        self.assertFalse(dec_rb.should_admit(True))
+        self.assertTrue(assessor_off.allows_admission(dec_rb))
+        self.assertIsNone(dec_rb.to_metadata_stamp()["policy_version"])
 
 
 class TestStage312CoreIntegrationOffline(unittest.IsolatedAsyncioTestCase):
@@ -320,6 +323,216 @@ class TestStage312CoreIntegrationOffline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r2.admission_status, "REJECT")
         self.assertEqual(len(exact_cache._entries), 0)
 
+    async def test_rollback_reenable_revalidates_exact_semantic_and_blocks_defective(self) -> None:
+        exact_cache = ExactCache()
+        emb = DeterministicMockEmbeddingProvider(model="deterministic-mock-384", dimensions=384)
+        vs = InMemoryVectorStore(dimensions=384, exact_cache=exact_cache)
+        assessor_off = ResponseQualityAssessor(
+            config=ResponseQualityPolicyConfig(enabled=False, fail_closed_on_uncertain=True)
+        )
+        policy_off = SemanticCachePolicy(configured_model="deterministic-mock-384", quality_assessor=assessor_off)
+        sem_off = SemanticCacheService(
+            embedding_provider=emb,
+            vector_store=vs,
+            policy=policy_off,
+            quality_assessor=assessor_off,
+        )
+        ctrl = SemanticServingController(initial_enabled=True)
+        core_off = IntelliCacheCore(
+            cache=exact_cache,
+            cache_enabled=True,
+            semantic_cache=sem_off,
+            semantic_serving_controller=ctrl,
+            semantic_cache_startup_enabled=True,
+            quality_assessor=assessor_off,
+        )
+
+        unsafe_sql = "```python\nrow = await conn.fetchrow(f\"SELECT id FROM users WHERE email = '{email}'\")\n```"
+        safe_sql = "```python\nrow = await conn.fetchrow(\"SELECT id FROM users WHERE email = $1\", email)\n```"
+        prov = _StaticSequenceProvider([unsafe_sql, safe_sql, safe_sql])
+        req_seed = GenerationRequest(
+            model="llama-3.3-70b-versatile",
+            messages=[ChatMessage(role="user", content="How do I query users by email in Python asyncpg?")],
+            temperature=0.0,
+            namespace="ns_rb_re",
+            visibility="tenant_shared",
+        )
+        res_rb = await core_off.execute_query(req_seed, prov)
+        self.assertEqual(res_rb.quality_status, QualityStatus.NOT_EVALUATED.value)
+        self.assertEqual(len(exact_cache._entries), 1)
+        stored_exact = next(iter(exact_cache._entries.values()))
+        self.assertEqual(stored_exact.metadata["quality_assurance"]["status"], QualityStatus.NOT_EVALUATED.value)
+        self.assertIsNone(stored_exact.metadata["quality_assurance"]["policy_version"])
+        self.assertEqual(await vs.get_record_count("ns_rb_re"), 1)
+
+        # Stored semantic record must NOT claim quality_status == PASS
+        vec_rec = next(iter(vs._records.values()))
+        self.assertEqual(vec_rec.metadata["quality_assurance"]["status"], QualityStatus.NOT_EVALUATED.value)
+        self.assertIsNone(vec_rec.metadata["compatibility_evidence"].get("quality_status"))
+
+        # Re-enable quality checks and verify both exact repeat and semantic paraphrase reject defective rollback entry
+        assessor_on = ResponseQualityAssessor(
+            config=ResponseQualityPolicyConfig(enabled=True, fail_closed_on_uncertain=True)
+        )
+        policy_on = SemanticCachePolicy(configured_model="deterministic-mock-384", quality_assessor=assessor_on)
+        sem_on = SemanticCacheService(
+            embedding_provider=emb,
+            vector_store=vs,
+            policy=policy_on,
+            quality_assessor=assessor_on,
+            evidence_authority=sem_off.evidence_authority,
+        )
+        core_on = IntelliCacheCore(
+            cache=exact_cache,
+            cache_enabled=True,
+            semantic_cache=sem_on,
+            semantic_serving_controller=ctrl,
+            semantic_cache_startup_enabled=True,
+            quality_assessor=assessor_on,
+        )
+
+        # Semantic paraphrase MUST NOT serve unsafe SQL rollback entry; triggers fresh safe generation
+        req_para = GenerationRequest(
+            model="llama-3.3-70b-versatile",
+            messages=[ChatMessage(role="user", content="How to query users by email using Python asyncpg?")],
+            temperature=0.0,
+            namespace="ns_rb_re",
+            visibility="tenant_shared",
+        )
+        res_para = await core_on.execute_query(req_para, prov)
+        self.assertFalse(res_para.cached)
+        self.assertEqual(res_para.text, safe_sql)
+
+        # Exact repeat of original prompt MUST NOT serve unsafe SQL rollback entry either
+        res_exact = await core_on.execute_query(req_seed, prov)
+        self.assertFalse(res_exact.cached)
+        self.assertEqual(res_exact.text, safe_sql)
+        self.assertEqual(prov.calls, 3)
+
+    async def test_artifact_verifier_blocks_exact_semantic_and_stream_persistence(self) -> None:
+        exact_cache = ExactCache()
+        emb = DeterministicMockEmbeddingProvider(model="deterministic-mock-384", dimensions=384)
+        vs = InMemoryVectorStore(dimensions=384, exact_cache=exact_cache)
+        assessor = ResponseQualityAssessor()
+        policy = SemanticCachePolicy(configured_model="deterministic-mock-384", quality_assessor=assessor)
+        sem = SemanticCacheService(
+            embedding_provider=emb,
+            vector_store=vs,
+            policy=policy,
+            quality_assessor=assessor,
+        )
+        ctrl = SemanticServingController(initial_enabled=True)
+        core = IntelliCacheCore(
+            cache=exact_cache,
+            cache_enabled=True,
+            semantic_cache=sem,
+            semantic_serving_controller=ctrl,
+            semantic_cache_startup_enabled=True,
+            quality_assessor=assessor,
+        )
+
+        # 1. Valid JSON -> 1 exact row, 1 semantic row, ADMIT
+        valid_json = '{"ok": true}'
+        prov_ok = _StaticSequenceProvider([valid_json])
+        req_ok = GenerationRequest(
+            model="llama-3.3-70b-versatile",
+            messages=[ChatMessage(role="user", content="Serialize health status in Python and output strict JSON")],
+            namespace="ns_ver_ok",
+            visibility="tenant_shared",
+        )
+        r_ok = await core.execute_query(req_ok, prov_ok)
+        self.assertEqual(r_ok.admission_status, "ADMIT")
+        self.assertEqual(len(exact_cache._entries), 1)
+        self.assertEqual(await vs.get_record_count("ns_ver_ok"), 1)
+
+        # Helper asserting 0 exact rows, 0 semantic rows, REJECT, and repeat request re-invokes provider
+        async def _assert_blocked(req: GenerationRequest, bad_resp: str, good_resp: str, finish_reason: str = "stop") -> None:
+            before_exact = len(exact_cache._entries)
+            before_sem = await vs.get_record_count(req.namespace)
+            prov = _StaticSequenceProvider([bad_resp, good_resp], finish_reasons=[finish_reason, "stop"])
+            r1 = await core.execute_query(req, prov)
+            self.assertFalse(r1.cached)
+            self.assertEqual(r1.admission_status, "REJECT")
+            self.assertEqual(len(exact_cache._entries), before_exact)
+            self.assertEqual(await vs.get_record_count(req.namespace), before_sem)
+            r2 = await core.execute_query(req, prov)
+            self.assertFalse(r2.cached)
+            self.assertEqual(prov.calls, 2)
+
+        # 2. Malformed JSON response
+        await _assert_blocked(
+            GenerationRequest(
+                model="llama-3.3-70b-versatile",
+                messages=[ChatMessage(role="user", content="Serialize malformed test in Python and output strict JSON")],
+                namespace="ns_ver_badjson",
+                visibility="tenant_shared",
+            ),
+            "{invalid json",
+            '{"fixed": true}',
+        )
+
+        # 3. JSON Schema violation
+        schema = {
+            "type": "object",
+            "properties": {"id": {"type": "integer"}},
+            "required": ["id"],
+            "additionalProperties": False,
+        }
+        await _assert_blocked(
+            GenerationRequest(
+                model="llama-3.3-70b-versatile",
+                messages=[ChatMessage(role="user", content="Parse user payload in Python as JSON conforming to schema")],
+                namespace="ns_ver_schema",
+                visibility="tenant_shared",
+                metadata={"json_schema": schema},
+            ),
+            '{"id": "not_an_int"}',
+            '{"id": 7}',
+        )
+
+        # 4. Exceeded output constraints (max_words)
+        await _assert_blocked(
+            GenerationRequest(
+                model="llama-3.3-70b-versatile",
+                messages=[ChatMessage(role="user", content="Explain caching in at most 5 words")],
+                namespace="ns_ver_maxwords",
+                visibility="tenant_shared",
+            ),
+            "one two three four five six seven eight words",
+            "Fast local deterministic lookup layer",
+        )
+
+        # 5. Truncated response (finish_reason="length")
+        await _assert_blocked(
+            GenerationRequest(
+                model="llama-3.3-70b-versatile",
+                messages=[ChatMessage(role="user", content="Produce metrics payload in Python as strict JSON")],
+                namespace="ns_ver_trunc",
+                visibility="tenant_shared",
+            ),
+            '{"ok": true}',
+            '{"ok": true}',
+            finish_reason="length",
+        )
+
+        # 6. Invalid streamed JSON -> exact cache unchanged and repeat stream calls provider again
+        before_stream_exact = len(exact_cache._entries)
+        s_prov = _StaticSequenceProvider(["{broken_stream_json", '{"stream": "ok"}'])
+        s_req = GenerationRequest(
+            model="llama-3.3-70b-versatile",
+            messages=[ChatMessage(role="user", content="Stream status payload in Python and output strict JSON")],
+            stream=True,
+            namespace="ns_ver_stream",
+            visibility="tenant_shared",
+        )
+        c1 = [c async for c in core.execute_stream(s_req, s_prov)]
+        self.assertTrue(any(c.done for c in c1))
+        self.assertEqual(len(exact_cache._entries), before_stream_exact)
+        c2 = [c async for c in core.execute_stream(s_req, s_prov)]
+        self.assertTrue(any(c.done for c in c2))
+        self.assertEqual(s_prov.calls, 2)
+        self.assertEqual(len(exact_cache._entries), before_stream_exact + 1)
+
 
 @unittest.skipUnless(
     os.getenv("RUN_FASTEMBED_PGVECTOR_TEST", "").lower() in ("1", "true", "yes"),
@@ -356,8 +569,15 @@ class TestStage312PgvectorFastEmbedIntegration(unittest.IsolatedAsyncioTestCase)
             self.assertTrue(e2e["concurrent_telemetry_isolation"]["passed"])
 
             perf_rb = await evaluate_performance_and_rollback(db_url, dataset, embedder, synthetic_delay_ms=25.0)
-            self.assertTrue(perf_rb["rollback_verification"]["quality_checks_disabled_reported"])
-            self.assertTrue(perf_rb["rollback_verification"]["artifact_verifier_still_blocked_invalid_json"])
+            rb = perf_rb["rollback_verification"]
+            self.assertTrue(rb["quality_checks_disabled_reported"])
+            self.assertTrue(rb["artifact_verifier_still_blocked_invalid_json"])
+            self.assertEqual(rb["invalid_json_exact_rows"], 0)
+            self.assertEqual(rb["invalid_json_semantic_rows"], 0)
+            self.assertTrue(rb["rollback_reenable_exact_blocked"])
+            self.assertTrue(rb["rollback_reenable_semantic_blocked"])
+            self.assertTrue(rb["rollback_backfill_refused_while_disabled"])
+            self.assertTrue(rb["reenabled_backfill_quarantined_rollback_defective"])
         finally:
             await embedder.close()
 

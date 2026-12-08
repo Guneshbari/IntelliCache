@@ -53,6 +53,7 @@ from ..semantic_cache.control import (
 from ..semantic_cache.interfaces import BaseSemanticCache
 
 
+from ..semantic_cache.compatibility import CompatibilityExtractor, extract_effective_user_query
 from ..semantic_cache.context import ScopeResolution, analyze_request_context, resolve_context_cache_scope
 from ..semantic_cache.contracts import (
     AdmissionDecision,
@@ -67,6 +68,11 @@ from ..semantic_cache.quality import (
     QualityStatus,
     ResponseQualityAssessor,
     ResponseQualityDecision,
+)
+from ..semantic_cache.verification import (
+    ResponseArtifactVerifier,
+    compute_canonical_schema_digest,
+    extract_requested_json_schema,
 )
 
 
@@ -87,6 +93,8 @@ class IntelliCacheCore:
         semantic_cache_startup_enabled: Optional[bool] = None,
         dist_single_flight: Optional[PostgresDistributedSingleFlight] = None,
         quality_assessor: Optional[ResponseQualityAssessor] = None,
+        artifact_verifier: Optional[ResponseArtifactVerifier] = None,
+        compat_extractor: Optional[CompatibilityExtractor] = None,
     ):
         self.cache = cache
         self.single_flight = single_flight or SingleFlightCoordinator()
@@ -109,6 +117,31 @@ class IntelliCacheCore:
                 if isinstance(sem_assessor, ResponseQualityAssessor)
                 else ResponseQualityAssessor()
             )
+        )
+        sem_verifier = getattr(semantic_cache, "verifier", None)
+        self.artifact_verifier = (
+            artifact_verifier
+            if isinstance(artifact_verifier, ResponseArtifactVerifier)
+            else (
+                sem_verifier
+                if isinstance(sem_verifier, ResponseArtifactVerifier)
+                else ResponseArtifactVerifier()
+            )
+        )
+        sem_policy = getattr(semantic_cache, "policy", None)
+        sem_extractor = getattr(sem_policy, "extractor", None)
+        self.compat_extractor = (
+            compat_extractor
+            if isinstance(compat_extractor, CompatibilityExtractor)
+            else (
+                sem_extractor
+                if isinstance(sem_extractor, CompatibilityExtractor)
+                else CompatibilityExtractor()
+            )
+        )
+        cfg_model = getattr(sem_policy, "configured_model", None)
+        self._configured_embedding_model = (
+            str(cfg_model).strip() if isinstance(cfg_model, str) and cfg_model.strip() else "nomic-embed-text"
         )
 
     def _get_collector(self) -> RuntimeMetricsCollector:
@@ -362,7 +395,28 @@ class IntelliCacheCore:
         result.cache_type = "none"
         return result
 
-    def _validate_exact_entry_quality(
+    @staticmethod
+    def _artifact_verification_stamp(ver_res: ResponseVerificationResult) -> dict[str, Any]:
+        """Compact, secret-free artifact verification stamp persisted in cache metadata."""
+        return {
+            "verifier_version": ver_res.verifier_version,
+            "status": ver_res.status.value,
+            "reason_code": ver_res.reason_code.value,
+            "truncation_status": ver_res.truncation_status.value,
+            "verified_output_format": ver_res.verified_output_format,
+            "verified_schema_digest": ver_res.verified_schema_digest,
+            "verified_constraints": list(ver_res.verified_constraints),
+        }
+
+    def _extract_request_metadata_safe(self, request: GenerationRequest) -> Any:
+        ctx_eval = analyze_request_context(request)
+        return self.compat_extractor.extract(
+            request,
+            self._configured_embedding_model,
+            context_assessment=ctx_eval,
+        )
+
+    def _validate_exact_entry_admission(
         self,
         request: GenerationRequest,
         cached_entry: CacheEntry,
@@ -370,23 +424,85 @@ class IntelliCacheCore:
         collector: RuntimeMetricsCollector,
     ) -> bool:
         """
-        Ensures exact-cache hits cannot bypass active Stage 3.12 quality policy.
-        Entries lacking matching quality metadata undergo lazy deterministic revalidation.
+        Ensures exact-cache hits satisfy BOTH mandatory ResponseArtifactVerifier checks
+        (even during quality rollback) AND active Stage 3.12 quality policy checks.
+        Entries lacking verified stamps or stamped `NOT_EVALUATED` undergo deterministic revalidation.
         """
+        meta = getattr(cached_entry, "metadata", None)
+        response_txt = getattr(cached_entry, "response", "") or ""
+        req_extra = request.metadata if isinstance(getattr(request, "metadata", None), dict) else None
+        query_text = extract_effective_user_query(request)
+        req_meta = None
+
+        # 1. Mandatory structural / format / schema / constraint / truncation verification
+        av = meta.get("artifact_verification") if isinstance(meta, dict) else None
+        av_ok = bool(
+            isinstance(av, dict)
+            and av.get("verifier_version") == self.artifact_verifier.VERIFIER_VERSION
+            and av.get("status") == VerificationStatus.VERIFIED.value
+            and av.get("truncation_status") != TruncationStatus.TRUNCATED.value
+        )
+        schema_obj, schema_malformed = extract_requested_json_schema(query_text, req_extra)
+        expected_schema_digest = (
+            compute_canonical_schema_digest(schema_obj)
+            if (schema_obj is not None and not schema_malformed)
+            else None
+        )
+        schema_stamp_ok = (
+            not schema_malformed
+            and (
+                expected_schema_digest is None
+                or (isinstance(av, dict) and av.get("verified_schema_digest") == expected_schema_digest)
+            )
+        )
+        if not (av_ok and schema_stamp_ok):
+            try:
+                req_meta = self._extract_request_metadata_safe(request)
+                ver_res = self.artifact_verifier.verify(
+                    response_text=response_txt,
+                    request_metadata=req_meta,
+                    query_text=query_text,
+                    request_extra_metadata=req_extra,
+                )
+            except Exception as exc:
+                collector.record_admission_outcome(ns, AdmissionStatus.UNCERTAIN.value)
+                logger.warning("Exact cache artifact verification failed closed (%s).", type(exc).__name__)
+                return False
+            if not ver_res.is_verified:
+                adm_status = (
+                    AdmissionStatus.REJECT
+                    if ver_res.status == VerificationStatus.FAILED
+                    else AdmissionStatus.UNCERTAIN
+                )
+                collector.record_admission_outcome(ns, adm_status.value)
+                logger.info(
+                    "Exact cache serving blocked by artifact verifier (%s) for ns='%s'.",
+                    ver_res.reason_code.value,
+                    ns,
+                )
+                return False
+
+        # 2. Active Stage 3.12 response quality policy check (never trusts NOT_EVALUATED)
         if not self.quality_assessor.config.enabled:
             return True
-        meta = getattr(cached_entry, "metadata", None)
         qa = meta.get("quality_assurance") if isinstance(meta, dict) else None
         active_ver = self.quality_assessor.config.policy_version
         if isinstance(qa, dict) and qa.get("policy_version") == active_ver:
             if qa.get("status") == QualityStatus.PASS.value:
                 return True
-            collector.record_quality_serving_blocked(ns, reason_code=qa.get("reason_code"))
-            return False
+            if qa.get("status") in (QualityStatus.REJECT.value, QualityStatus.UNCERTAIN.value):
+                collector.record_quality_serving_blocked(ns, reason_code=qa.get("reason_code"))
+                return False
 
+        if req_meta is None:
+            try:
+                req_meta = self._extract_request_metadata_safe(request)
+            except Exception:
+                req_meta = None
         decision = self.quality_assessor.assess_request(
             request=request,
-            response_text=getattr(cached_entry, "response", "") or "",
+            response_text=response_txt,
+            request_metadata=req_meta,
         )
         if decision.should_admit(self.quality_assessor.config.fail_closed_on_uncertain):
             return True
@@ -398,35 +514,112 @@ class IntelliCacheCore:
         )
         return False
 
-    def _assess_generated_response_quality(
+    def _validate_exact_entry_quality(
+        self,
+        request: GenerationRequest,
+        cached_entry: CacheEntry,
+        ns: str,
+        collector: RuntimeMetricsCollector,
+    ) -> bool:
+        """Backwards-compatible entry point for exact cache admission/quality validation."""
+        return self._validate_exact_entry_admission(request, cached_entry, ns, collector)
+
+    def _assess_generated_response_admission(
         self,
         *,
         request: GenerationRequest,
-        result: GenerationResult,
+        response_text: str,
+        finish_reason: Optional[str],
+        completion_tokens: int,
+        request_max_tokens: Optional[int],
         ns: str,
         collector: RuntimeMetricsCollector,
-    ) -> tuple[ResponseQualityDecision, bool]:
-        """Evaluates upstream response quality once before exact or semantic persistence."""
-        completion_toks = getattr(getattr(result, "usage", None), "completion_tokens", 0) or 0
+        result_target: Optional[GenerationResult] = None,
+    ) -> tuple[ResponseVerificationResult, Optional[ResponseQualityDecision], bool]:
+        """
+        Shared pre-persistence admission gate executing BOTH ResponseArtifactVerifier
+        and ResponseQualityAssessor once before exact, streaming, DSF, or semantic persistence.
+        """
+        query_text = extract_effective_user_query(request)
+        req_extra = request.metadata if isinstance(getattr(request, "metadata", None), dict) else None
+        try:
+            req_meta = self._extract_request_metadata_safe(request)
+            ver_res = self.artifact_verifier.verify(
+                response_text=response_text,
+                request_metadata=req_meta,
+                query_text=query_text,
+                finish_reason=finish_reason,
+                completion_tokens=int(completion_tokens),
+                request_max_tokens=request_max_tokens,
+                request_extra_metadata=req_extra,
+            )
+        except Exception as exc:
+            ver_res = ResponseVerificationResult(
+                status=VerificationStatus.UNCERTAIN,
+                truncation_status=TruncationStatus.UNKNOWN,
+                reason_code=CompatibilityReasonCode.VALIDATOR_EXCEPTION,
+                message=f"Response verifier error: {exc}",
+                verifier_version=self.artifact_verifier.VERIFIER_VERSION,
+            )
+
+        if not ver_res.is_verified:
+            if ver_res.status == VerificationStatus.FAILED:
+                adm_status = AdmissionStatus.REJECT
+                adm_code = (
+                    ver_res.reason_code
+                    if ver_res.reason_code in (
+                        CompatibilityReasonCode.ADMISSION_REJECTED_CONTEXT_UNCERTAIN,
+                        CompatibilityReasonCode.ADMISSION_REJECTED_CONTEXT_PRIVACY,
+                    )
+                    else CompatibilityReasonCode.ADMISSION_REJECTED_VERIFICATION
+                )
+            else:
+                adm_status = AdmissionStatus.UNCERTAIN
+                adm_code = (
+                    ver_res.reason_code
+                    if ver_res.reason_code == CompatibilityReasonCode.ADMISSION_REJECTED_CONTEXT_UNCERTAIN
+                    else CompatibilityReasonCode.ADMISSION_UNCERTAIN_VERIFICATION
+                )
+            collector.record_admission_outcome(ns, adm_status.value)
+            decision = AdmissionDecision(
+                status=adm_status,
+                reason_code=adm_code,
+                message=ver_res.message,
+                verification=ver_res,
+                diagnostics={
+                    "verification_reason_code": ver_res.reason_code.value,
+                    "verification_status": ver_res.status.value,
+                },
+            )
+            if result_target is not None:
+                result_target.admission_decision = decision
+                result_target.admission_status = adm_status.value
+                result_target.admission_reason_code = ver_res.reason_code.value
+            if self.semantic_cache is not None and hasattr(self.semantic_cache, "last_admission_decision"):
+                self.semantic_cache.last_admission_decision = decision
+            return ver_res, None, False
+
         q_dec = self.quality_assessor.assess_request(
             request=request,
-            response_text=result.text,
-            finish_reason=getattr(result, "finish_reason", None),
-            completion_tokens=int(completion_toks),
-            request_max_tokens=request.max_tokens,
+            response_text=response_text,
+            request_metadata=req_meta,
+            finish_reason=finish_reason,
+            completion_tokens=int(completion_tokens),
+            request_max_tokens=request_max_tokens,
         )
-        if q_dec.reason_code != QualityReasonCode.QUALITY_DISABLED_ROLLBACK:
+        if q_dec.status != QualityStatus.NOT_EVALUATED:
             collector.record_quality_outcome(
                 ns,
                 status=q_dec.status.value,
                 reason_code=q_dec.reason_code.value,
                 latency_ms=q_dec.latency_ms,
             )
-        result.quality_status = q_dec.status.value
-        result.quality_reason_code = q_dec.reason_code.value
-        result.quality_decision = q_dec
+        if result_target is not None:
+            result_target.quality_status = q_dec.status.value
+            result_target.quality_reason_code = q_dec.reason_code.value
+            result_target.quality_decision = q_dec
 
-        admit_allowed = q_dec.should_admit(self.quality_assessor.config.fail_closed_on_uncertain)
+        admit_allowed = self.quality_assessor.allows_admission(q_dec)
         if not admit_allowed:
             adm_status = (
                 AdmissionStatus.REJECT
@@ -442,21 +635,11 @@ class IntelliCacheCore:
                     else CompatibilityReasonCode.ADMISSION_UNCERTAIN_QUALITY
                 )
             )
-            trunc_ver = (
-                ResponseVerificationResult(
-                    status=VerificationStatus.FAILED,
-                    truncation_status=TruncationStatus.TRUNCATED,
-                    reason_code=CompatibilityReasonCode.VERIFICATION_FAILED_TRUNCATED,
-                    message=q_dec.message,
-                )
-                if q_dec.reason_code == QualityReasonCode.QUALITY_REJECTED_TRUNCATED_RESPONSE
-                else None
-            )
             decision = AdmissionDecision(
                 status=adm_status,
                 reason_code=adm_code,
                 message=f"{q_dec.reason_code.value}: {q_dec.message}",
-                verification=trunc_ver,
+                verification=ver_res,
                 quality_decision=q_dec,
                 diagnostics={
                     "quality_latency_ms": round(q_dec.latency_ms, 3),
@@ -465,11 +648,47 @@ class IntelliCacheCore:
                     "quality_policy_version": q_dec.policy_version,
                 },
             )
-            result.admission_decision = decision
-            result.admission_status = adm_status.value
-            result.admission_reason_code = q_dec.reason_code.value
+            if result_target is not None:
+                result_target.admission_decision = decision
+                result_target.admission_status = adm_status.value
+                result_target.admission_reason_code = q_dec.reason_code.value
             if self.semantic_cache is not None and hasattr(self.semantic_cache, "last_admission_decision"):
                 self.semantic_cache.last_admission_decision = decision
+        return ver_res, q_dec, admit_allowed
+
+    def _assess_generated_response_quality(
+        self,
+        *,
+        request: GenerationRequest,
+        result: GenerationResult,
+        ns: str,
+        collector: RuntimeMetricsCollector,
+    ) -> tuple[ResponseQualityDecision, bool]:
+        """Backwards-compatible wrapper over shared pre-persistence admission check."""
+        completion_toks = getattr(getattr(result, "usage", None), "completion_tokens", 0) or 0
+        _ver_res, q_dec, admit_allowed = self._assess_generated_response_admission(
+            request=request,
+            response_text=result.text,
+            finish_reason=getattr(result, "finish_reason", None),
+            completion_tokens=int(completion_toks),
+            request_max_tokens=request.max_tokens,
+            ns=ns,
+            collector=collector,
+            result_target=result,
+        )
+        if q_dec is None:
+            q_dec = ResponseQualityDecision(
+                status=QualityStatus.REJECT if _ver_res.status == VerificationStatus.FAILED else QualityStatus.UNCERTAIN,
+                reason_code=(
+                    QualityReasonCode.QUALITY_REJECTED_TRUNCATED_RESPONSE
+                    if _ver_res.reason_code == CompatibilityReasonCode.VERIFICATION_FAILED_TRUNCATED
+                    else QualityReasonCode.QUALITY_UNCERTAIN_CHECK_ERROR
+                ),
+                message=_ver_res.message,
+                policy_version=self.quality_assessor.config.policy_version,
+                category="verification",
+                checks_executed=("artifact_verifier",),
+            )
         return q_dec, admit_allowed
 
     async def _run_semantic_indexing(
@@ -479,6 +698,7 @@ class IntelliCacheCore:
         ns: str,
         *,
         precomputed_quality: Optional[ResponseQualityDecision] = None,
+        precomputed_verification: Optional[ResponseVerificationResult] = None,
     ) -> None:
         """Indexes upstream output semantically and binds the request-local admission decision."""
         if self.semantic_cache is None or not self.semantic_cache_startup_enabled:
@@ -486,20 +706,16 @@ class IntelliCacheCore:
         try:
             if hasattr(self.semantic_cache, "index_with_decision"):
                 index_fn = self.semantic_cache.index_with_decision
-                accepts_precomputed = False
-                if precomputed_quality is not None:
-                    try:
-                        accepts_precomputed = "precomputed_quality" in inspect.signature(index_fn).parameters
-                    except (TypeError, ValueError):
-                        accepts_precomputed = False
-                if accepts_precomputed:
-                    admitted, decision = await index_fn(
-                        request,
-                        result,
-                        precomputed_quality=precomputed_quality,
-                    )
-                else:
-                    admitted, decision = await index_fn(request, result)
+                kwargs: dict[str, Any] = {}
+                try:
+                    sig_params = inspect.signature(index_fn).parameters
+                    if precomputed_quality is not None and "precomputed_quality" in sig_params:
+                        kwargs["precomputed_quality"] = precomputed_quality
+                    if precomputed_verification is not None and "precomputed_verification" in sig_params:
+                        kwargs["precomputed_verification"] = precomputed_verification
+                except (TypeError, ValueError):
+                    kwargs = {}
+                admitted, decision = await index_fn(request, result, **kwargs)
             else:
                 admitted = await self.semantic_cache.index(request, result)
                 decision = getattr(self.semantic_cache, "last_admission_decision", None)
@@ -954,6 +1170,7 @@ class IntelliCacheCore:
         dist_lease: Optional[DistributedLease] = None,
         dist_lease_lost: bool = False,
         precomputed_quality: Optional[ResponseQualityDecision] = None,
+        precomputed_verification: Optional[ResponseVerificationResult] = None,
     ) -> bool:
         """
         Persists exact cache entry and commits distributed SingleFlight exact outcome.
@@ -1073,6 +1290,7 @@ class IntelliCacheCore:
                     result,
                     ns,
                     precomputed_quality=precomputed_quality,
+                    precomputed_verification=precomputed_verification,
                 )
         finally:
             if not cache_write_succeeded and not cancelled and flight_key is not None and shared_future is not None:
@@ -1309,13 +1527,18 @@ class IntelliCacheCore:
                         collector.record_latency(ns, "total_request_latency_ms", total_latency_ms)
                         raise
 
-                    fb_q_dec, fb_admit_allowed = self._assess_generated_response_quality(
+                    fb_toks = getattr(getattr(fallback_result, "usage", None), "completion_tokens", 0) or 0
+                    fb_ver_res, fb_q_dec, fb_admit_allowed = self._assess_generated_response_admission(
                         request=request,
-                        result=fallback_result,
+                        response_text=fallback_result.text,
+                        finish_reason=getattr(fallback_result, "finish_reason", None),
+                        completion_tokens=int(fb_toks),
+                        request_max_tokens=request.max_tokens,
                         ns=ns,
                         collector=collector,
+                        result_target=fallback_result,
                     )
-                    if fb_admit_allowed:
+                    if fb_admit_allowed and fb_q_dec is not None:
                         fallback_entry = CacheEntry(
                             response=fallback_result.text,
                             model=fallback_result.model,
@@ -1326,6 +1549,7 @@ class IntelliCacheCore:
                             owner_principal_id=entry_owner,
                             metadata={
                                 "cache_type": "exact",
+                                "artifact_verification": self._artifact_verification_stamp(fb_ver_res),
                                 "quality_assurance": fb_q_dec.to_metadata_stamp(),
                             },
                         )
@@ -1337,6 +1561,7 @@ class IntelliCacheCore:
                             collector=collector,
                             ns=ns,
                             precomputed_quality=fb_q_dec,
+                            precomputed_verification=fb_ver_res,
                         )
                     total_latency_ms = (time.perf_counter() - start_time) * 1000.0
                     collector.record_latency(ns, "total_request_latency_ms", total_latency_ms)
@@ -1559,25 +1784,35 @@ class IntelliCacheCore:
                 fingerprint=fingerprint,
             )
 
-            # 6. Shared quality assurance gate BEFORE in-process flight/cache persistence (Stage 3.12)
-            quality_decision, admit_allowed = self._assess_generated_response_quality(
+            # 6. Shared pre-persistence admission gate (ResponseArtifactVerifier + ResponseQualityAssessor)
+            res_toks = getattr(getattr(result, "usage", None), "completion_tokens", 0) or 0
+            ver_res, quality_decision, admit_allowed = self._assess_generated_response_admission(
                 request=request,
-                result=result,
+                response_text=result.text,
+                finish_reason=getattr(result, "finish_reason", None),
+                completion_tokens=int(res_toks),
+                request_max_tokens=request.max_tokens,
                 ns=ns,
                 collector=collector,
+                result_target=result,
             )
             await self._stop_renewal_task(renewal_task)
             renewal_task = None
             lease_lost_now = bool(lease_lost_event is not None and lease_lost_event.is_set())
 
-            if not admit_allowed:
+            if not admit_allowed or quality_decision is None:
                 # Never persist rejected/uncertain responses into exact or semantic storage,
                 # and never complete distributed SingleFlight with outcome='exact'/'semantic'.
+                failure_reason = (
+                    quality_decision.reason_code.value
+                    if quality_decision is not None
+                    else ver_res.reason_code.value
+                )
                 if self.dist_single_flight is not None and dist_lease is not None and not lease_lost_now:
                     dist_outcome_committed = True
                     await self._safe_dist_complete_failure(
                         dist_lease,
-                        failure_code=quality_decision.reason_code.value,
+                        failure_code=failure_reason,
                         ns=ns,
                     )
                 blocked_entry = CacheEntry(
@@ -1605,7 +1840,7 @@ class IntelliCacheCore:
                 collector.record_latency(ns, "total_request_latency_ms", total_latency_ms)
                 return result
 
-            # 6b. Complete SingleFlight for followers IMMEDIATELY with quality-approved entry
+            # 6b. Complete SingleFlight for followers IMMEDIATELY with admission-approved entry
             entry = CacheEntry(
                 response=result.text,
                 model=result.model,
@@ -1616,6 +1851,7 @@ class IntelliCacheCore:
                 owner_principal_id=entry_owner,
                 metadata={
                     "cache_type": "exact",
+                    "artifact_verification": self._artifact_verification_stamp(ver_res),
                     "quality_assurance": quality_decision.to_metadata_stamp(),
                 },
             )
@@ -1638,6 +1874,7 @@ class IntelliCacheCore:
                 dist_lease=dist_lease,
                 dist_lease_lost=lease_lost_now,
                 precomputed_quality=quality_decision,
+                precomputed_verification=ver_res,
             )
 
             total_latency_ms = (time.perf_counter() - start_time) * 1000.0
@@ -1870,21 +2107,16 @@ class IntelliCacheCore:
 
                         if stream_success and full_text.strip() and self.cache_enabled and not request.bypass_cache and can_use_exact_cache:
                             stream_completion_toks = getattr(usage, "completion_tokens", 0) or 0
-                            stream_q_dec = self.quality_assessor.assess_request(
+                            stream_ver_res, stream_q_dec, stream_admit = self._assess_generated_response_admission(
                                 request=request,
                                 response_text=full_text,
                                 finish_reason=getattr(chunk, "finish_reason", None),
                                 completion_tokens=int(stream_completion_toks),
                                 request_max_tokens=request.max_tokens,
+                                ns=ns,
+                                collector=collector,
                             )
-                            if stream_q_dec.reason_code != QualityReasonCode.QUALITY_DISABLED_ROLLBACK:
-                                collector.record_quality_outcome(
-                                    ns,
-                                    status=stream_q_dec.status.value,
-                                    reason_code=stream_q_dec.reason_code.value,
-                                    latency_ms=stream_q_dec.latency_ms,
-                                )
-                            if stream_q_dec.should_admit(self.quality_assessor.config.fail_closed_on_uncertain):
+                            if stream_admit and stream_q_dec is not None:
                                 entry = CacheEntry(
                                     response=full_text,
                                     model=chunk.model or request.model,
@@ -1895,6 +2127,7 @@ class IntelliCacheCore:
                                     owner_principal_id=entry_owner,
                                     metadata={
                                         "cache_type": "exact",
+                                        "artifact_verification": self._artifact_verification_stamp(stream_ver_res),
                                         "quality_assurance": stream_q_dec.to_metadata_stamp(),
                                     },
                                 )

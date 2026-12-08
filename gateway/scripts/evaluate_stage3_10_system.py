@@ -144,9 +144,14 @@ class Stage310ControlledProvider(LLMProvider):
     def set_delay_ms(self, delay_ms: float) -> None:
         self.delay_seconds = max(0.0, float(delay_ms) / 1000.0)
 
-    def _build_answer(self, prompt: str) -> str:
+    def _build_answer(self, prompt: str, *, requested_format: Optional[str] = None) -> str:
         if prompt in self.response_map:
             return self.response_map[prompt]
+        fmt = (requested_format or "").strip().lower()
+        if fmt == "json":
+            return json.dumps({"status": "ok", "tag": self.tag})
+        if fmt == "yaml":
+            return f"status: ok\ntag: {self.tag}"
         lower = prompt.lower()
         if "json" in lower and "yaml" not in lower:
             return json.dumps({"status": "ok", "tag": self.tag})
@@ -182,7 +187,8 @@ class Stage310ControlledProvider(LLMProvider):
             err = self.fail_next_error
             self.fail_next_error = None
             raise err
-        text = self._build_answer(prompt)
+        req_fmt = request.metadata.get("output_format") if isinstance(request.metadata, dict) else None
+        text = self._build_answer(prompt, requested_format=req_fmt)
         finish_reason = self.finish_reason_map.get(prompt, "stop")
         prompt_tokens = max(16, len(prompt.split()) * 2 + 10)
         completion_tokens = max(24, len(text.split()) * 2 + 12)

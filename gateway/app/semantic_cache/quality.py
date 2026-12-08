@@ -78,11 +78,12 @@ SUPPORTED_ALGORITHM_FAMILIES = frozenset({
 
 
 class QualityStatus(str, Enum):
-    """Explicit tri-state outcome for cached response quality assurance."""
+    """Explicit outcome for cached response quality assurance (`PASS`/`REJECT`/`UNCERTAIN`/`NOT_EVALUATED`)."""
 
     PASS = "PASS"
     REJECT = "REJECT"
     UNCERTAIN = "UNCERTAIN"
+    NOT_EVALUATED = "NOT_EVALUATED"
 
     def __str__(self) -> str:
         return self.value
@@ -156,9 +157,16 @@ class ResponseQualityDecision:
     def is_passed(self) -> bool:
         return self.status == QualityStatus.PASS
 
-    def should_admit(self, fail_closed_on_uncertain: bool = True) -> bool:
+    def should_admit(
+        self,
+        fail_closed_on_uncertain: bool = True,
+        *,
+        allow_not_evaluated: bool = False,
+    ) -> bool:
         if self.status == QualityStatus.PASS:
             return True
+        if self.status == QualityStatus.NOT_EVALUATED:
+            return bool(allow_not_evaluated)
         if self.status == QualityStatus.UNCERTAIN and not fail_closed_on_uncertain:
             return True
         return False
@@ -166,7 +174,7 @@ class ResponseQualityDecision:
     def to_metadata_stamp(self) -> Dict[str, Any]:
         """Compact, prompt/secret-free stamp persisted inside cache/vector metadata."""
         return {
-            "policy_version": self.policy_version,
+            "policy_version": None if self.status == QualityStatus.NOT_EVALUATED else self.policy_version,
             "status": self.status.value,
             "reason_code": self.reason_code.value,
             "category": self.category,
@@ -1154,6 +1162,13 @@ class ResponseQualityAssessor:
                 latency_ms=elapsed,
             )
 
+    def allows_admission(self, decision: ResponseQualityDecision) -> bool:
+        """Returns True iff `decision` permits cache admission under current active policy."""
+        return decision.should_admit(
+            self.config.fail_closed_on_uncertain,
+            allow_not_evaluated=(not self.config.enabled),
+        )
+
     def _finish(
         self,
         t0: float,
@@ -1246,7 +1261,7 @@ class ResponseQualityAssessor:
         if not self.config.enabled:
             return self._finish(
                 t0,
-                status=QualityStatus.PASS,
+                status=QualityStatus.NOT_EVALUATED,
                 reason_code=QualityReasonCode.QUALITY_DISABLED_ROLLBACK,
                 message="Stage 3.12 quality checks disabled via operational rollback configuration.",
                 category="rollback",

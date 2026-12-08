@@ -247,6 +247,10 @@ class EvidenceAuthority:
             raise ValueError("Cannot mint response_verified evidence for a truncated response.")
         if verification.unverified_constraints:
             raise ValueError("Cannot mint response_verified evidence when unverified constraints remain.")
+        if quality_status is not None and str(quality_status).strip().upper() != "PASS":
+            raise ValueError(
+                f"Cannot mint compatibility evidence claiming quality status {quality_status!r}; omit quality_status when not PASS."
+            )
 
         ctx_contract = getattr(metadata, "context_contract", None)
         if ctx_contract is not None:

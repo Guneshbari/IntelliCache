@@ -25,6 +25,7 @@ from .contracts import (
     CompatibilityStatus,
     ContextClass,
     EligibilityResult,
+    ResponseVerificationResult,
     SemanticCacheStats,
     SemanticCompatibilityMetadata,
     SemanticHit,
@@ -604,6 +605,7 @@ class SemanticCacheService(BaseSemanticCache):
         result: GenerationResult,
         *,
         precomputed_quality: Optional[ResponseQualityDecision] = None,
+        precomputed_verification: Optional[ResponseVerificationResult] = None,
     ) -> Tuple[bool, Optional[AdmissionDecision]]:
         """
         Verifies and conditionally indexes an upstream generation result, returning a
@@ -619,6 +621,7 @@ class SemanticCacheService(BaseSemanticCache):
             request,
             result,
             precomputed_quality=precomputed_quality,
+            precomputed_verification=precomputed_verification,
         )
 
     async def _index_with_decision_impl(
@@ -627,6 +630,7 @@ class SemanticCacheService(BaseSemanticCache):
         result: GenerationResult,
         *,
         precomputed_quality: Optional[ResponseQualityDecision] = None,
+        precomputed_verification: Optional[ResponseVerificationResult] = None,
     ) -> Tuple[bool, Optional[AdmissionDecision]]:
         """
         Core request-local indexing implementation. Also updates `self.last_admission_decision`
@@ -758,36 +762,40 @@ class SemanticCacheService(BaseSemanticCache):
         req_extra = getattr(request, "metadata", None)
         completion_toks = getattr(getattr(result, "usage", None), "completion_tokens", 0) or 0
         verify_start = time.perf_counter()
-        try:
-            verification = self.verifier.verify(
-                response_text=result.text,
-                request_metadata=base_meta,
-                query_text=query_text,
-                finish_reason=getattr(result, "finish_reason", None),
-                completion_tokens=int(completion_toks),
-                request_max_tokens=request.max_tokens,
-                request_extra_metadata=req_extra if isinstance(req_extra, dict) else None,
-            )
-        except Exception as exc:
-            self.stats.admission_uncertain += 1
-            self.stats.semantic_admission_rejections += 1
-            collector.record_admission_outcome(ns, AdmissionStatus.UNCERTAIN.value)
-            collector.record_semantic_admission_outcome(ns, accepted=False)
-            self.stats.indexing_failures += 1
-            collector.record_indexing_failure(ns)
-            decision = AdmissionDecision(
-                status=AdmissionStatus.UNCERTAIN,
-                reason_code=CompatibilityReasonCode.VALIDATOR_EXCEPTION,
-                message=f"Response verifier error: {exc}",
-            )
-            self.last_admission_decision = decision
-            logger.warning(
-                "Response verifier raised unexpected error (%s): %s",
-                type(exc).__name__,
-                sanitize_error_message(str(exc)),
-            )
-            return False, decision
-        verify_lat_ms = (time.perf_counter() - verify_start) * 1000.0
+        if precomputed_verification is not None:
+            verification = precomputed_verification
+            verify_lat_ms = 0.0
+        else:
+            try:
+                verification = self.verifier.verify(
+                    response_text=result.text,
+                    request_metadata=base_meta,
+                    query_text=query_text,
+                    finish_reason=getattr(result, "finish_reason", None),
+                    completion_tokens=int(completion_toks),
+                    request_max_tokens=request.max_tokens,
+                    request_extra_metadata=req_extra if isinstance(req_extra, dict) else None,
+                )
+            except Exception as exc:
+                self.stats.admission_uncertain += 1
+                self.stats.semantic_admission_rejections += 1
+                collector.record_admission_outcome(ns, AdmissionStatus.UNCERTAIN.value)
+                collector.record_semantic_admission_outcome(ns, accepted=False)
+                self.stats.indexing_failures += 1
+                collector.record_indexing_failure(ns)
+                decision = AdmissionDecision(
+                    status=AdmissionStatus.UNCERTAIN,
+                    reason_code=CompatibilityReasonCode.VALIDATOR_EXCEPTION,
+                    message=f"Response verifier error: {exc}",
+                )
+                self.last_admission_decision = decision
+                logger.warning(
+                    "Response verifier raised unexpected error (%s): %s",
+                    type(exc).__name__,
+                    sanitize_error_message(str(exc)),
+                )
+                return False, decision
+            verify_lat_ms = (time.perf_counter() - verify_start) * 1000.0
 
         if verification.status != VerificationStatus.VERIFIED:
             self.stats.semantic_admission_rejections += 1
@@ -861,7 +869,7 @@ class SemanticCacheService(BaseSemanticCache):
                 elif quality_decision.status == QualityStatus.UNCERTAIN:
                     self.stats.quality_checks_uncertain += 1
 
-        if not quality_decision.should_admit(self.quality_assessor.config.fail_closed_on_uncertain):
+        if not self.quality_assessor.allows_admission(quality_decision):
             self.stats.semantic_admission_rejections += 1
             if quality_decision.status == QualityStatus.REJECT:
                 self.stats.admission_rejected += 1
@@ -910,6 +918,8 @@ class SemanticCacheService(BaseSemanticCache):
                 base_meta.context_contract is not None
                 and base_meta.context_contract.context_class == ContextClass.CONTEXT_INDEPENDENT
             )
+            ev_q_ver = quality_decision.policy_version if quality_decision.status == QualityStatus.PASS else None
+            ev_q_status = quality_decision.status.value if quality_decision.status == QualityStatus.PASS else None
             bound_evidence = self.evidence_authority.mint_response_verified_evidence(
                 cache_namespace=ns,
                 fingerprint=storage_fp,
@@ -919,8 +929,8 @@ class SemanticCacheService(BaseSemanticCache):
                 context_independent=is_ctx_independent,
                 visibility=req_vis,
                 owner_principal_id=owner_to_bind,
-                quality_policy_version=quality_decision.policy_version,
-                quality_status=quality_decision.status.value,
+                quality_policy_version=ev_q_ver,
+                quality_status=ev_q_status,
             )
             verified_meta_obj = SemanticCompatibilityMetadata(
                 schema_version=base_meta.schema_version,
@@ -937,6 +947,13 @@ class SemanticCacheService(BaseSemanticCache):
             meta["variant_key"] = variant_key
             meta["truncation_status"] = verification.truncation_status.value
             meta["admission_status"] = AdmissionStatus.ADMIT.value
+            meta["artifact_verification"] = {
+                "verifier_version": verification.verifier_version,
+                "status": verification.status.value,
+                "reason_code": verification.reason_code.value,
+                "verified_output_format": verification.verified_output_format,
+                "verified_schema_digest": verification.verified_schema_digest,
+            }
             meta["quality_assurance"] = quality_decision.to_metadata_stamp()
             meta["source_conversation_digest"] = compute_source_conversation_digest(request)
         except Exception as exc:

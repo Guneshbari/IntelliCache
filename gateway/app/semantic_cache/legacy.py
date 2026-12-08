@@ -477,9 +477,13 @@ class PostgresQualityLifecycleManager:
         pool: Any,
         *,
         assessor: Optional[ResponseQualityAssessor] = None,
+        verifier: Optional[ResponseArtifactVerifier] = None,
+        extractor: Optional[CompatibilityExtractor] = None,
     ):
         self.pool = pool
         self.assessor = assessor or ResponseQualityAssessor()
+        self.verifier = verifier or ResponseArtifactVerifier()
+        self.extractor = extractor or CompatibilityExtractor()
 
     async def revalidate_entries(
         self,
@@ -491,10 +495,15 @@ class PostgresQualityLifecycleManager:
         """
         Revalidates semantic vector rows (`semantic_variant_records` & `vector_records`)
         and `cache_entries` against the active `ResponseQualityAssessor` policy.
-        - Passing un-stamped entries are stamped with `quality_assurance`.
-        - Defective pre-3.12 semantic rows are stamped `REJECT` + `legacy_excluded=True`.
+        - Refuses execution if quality checks are disabled (rollback active).
+        - Passing un-stamped or rollback (`NOT_EVALUATED`) entries are revalidated and stamped `PASS`.
+        - Defective pre-3.12 or rollback semantic rows are stamped `REJECT` + `legacy_excluded=True`.
         - Defective exact rows are deleted (if `delete_defective_exact=True`) or stamped `REJECT`.
         """
+        if not self.assessor.config.enabled:
+            raise RuntimeError(
+                "PostgresQualityLifecycleManager cannot run backfill while ResponseQualityAssessor is disabled."
+            )
         policy_ver = self.assessor.config.policy_version
         report = QualityBackfillReport(dry_run=dry_run, policy_version=policy_ver)
         params: List[Any] = [namespace.strip()] if namespace else []
@@ -578,11 +587,28 @@ class PostgresQualityLifecycleManager:
                 if qa and qa.get("policy_version") == policy_ver and qa.get("status") == QualityStatus.PASS.value:
                     report.exact_already_compliant += 1
                     continue
+                resp_txt = row["response"] or ""
+                known_q = row["known_query"] or ""
+                ver_ok = True
+                if known_q:
+                    req_meta = self.extractor.extract_from_text(
+                        text=known_q,
+                        provider="groq",
+                        model="llama-3.3-70b-versatile",
+                        temperature=0.0,
+                        configured_model="nomic-embed-text",
+                    )
+                    ver_res = self.verifier.verify(
+                        response_text=resp_txt,
+                        request_metadata=req_meta,
+                        query_text=known_q,
+                    )
+                    ver_ok = ver_res.is_verified
                 q_dec = self.assessor.assess(
-                    query_text=row["known_query"] or "",
-                    response_text=row["response"] or "",
+                    query_text=known_q,
+                    response_text=resp_txt,
                 )
-                if q_dec.should_admit(self.assessor.config.fail_closed_on_uncertain):
+                if ver_ok and q_dec.should_admit(self.assessor.config.fail_closed_on_uncertain):
                     report.exact_revalidated_pass += 1
                     meta["quality_assurance"] = q_dec.to_metadata_stamp()
                     exact_updates.append((row["id"], json.dumps(meta)))

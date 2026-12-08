@@ -691,13 +691,22 @@ async def evaluate_performance_and_rollback(
     m_dsf = await _run_perf_mode("full_pipeline_quality_on", cache_enabled=True, semantic_enabled=True, dsf_enabled=True, quality_checks_enabled=True)
     m_rollback_dsf = await _run_perf_mode("full_pipeline_quality_rollback_off", cache_enabled=True, semantic_enabled=True, dsf_enabled=True, quality_checks_enabled=False)
 
-    # Operational rollback safety check: disabling Stage 3.12 MUST NOT bypass ResponseArtifactVerifier / CompatibilityValidator / Privacy
+    # Operational rollback safety & rollback -> re-enable lifecycle check
     await _reset_stage310_tables(db_url, include_runtime_control=True)
-    os.environ["RESPONSE_QUALITY_CHECKS_ENABLED"] = "false"
+    qual01_item = by_id["QUAL-01-ORIGINAL"]
+    qual02_item = by_id["QUAL-02-ORIGINAL"]
+    qual_bf_item = by_id["SQL-UNSAFE-FORMAT-PSYCOPG"]
+    prev_rb_env = os.environ.get("RESPONSE_QUALITY_CHECKS_ENABLED")
     try:
+        os.environ["RESPONSE_QUALITY_CHECKS_ENABLED"] = "false"
         prov_rb = Stage310ControlledProvider(
             delay_ms=5.0,
-            response_map={"Serialize status in Python to strict JSON": "{invalid json"},
+            response_map={
+                "Serialize status in Python to strict JSON": "{invalid json",
+                qual01_item["query"]: qual01_item["response"],
+                qual02_item["query"]: qual02_item["response"],
+                qual_bf_item["query"]: qual_bf_item["response"],
+            },
         )
         async with IndependentWorkerCluster(
             db_url=db_url,
@@ -708,18 +717,117 @@ async def evaluate_performance_and_rollback(
             shared_embedder=shared_embedder,
         ) as cluster:
             w0 = cluster.workers[0]["client"]
-            # Bad JSON still rejected by ResponseArtifactVerifier even when Stage 3.12 quality rollback=false
+            # 1. Bad JSON still rejected by BOTH exact and semantic persistence even when quality rollback=false
             r_bad_json = await w0.post(
                 "/query",
                 json={"prompt": "Serialize status in Python to strict JSON", "temperature": 0.0, "max_tokens": 256},
                 headers=headers_beta,
             )
+            r_bad_json_repeat = await w0.post(
+                "/query",
+                json={"prompt": "Serialize status in Python to strict JSON", "temperature": 0.0, "max_tokens": 256},
+                headers=headers_beta,
+            )
             async with cluster.workers[0]["pool"].acquire() as conn:
-                sem_after_rb = int(await conn.fetchval("SELECT COUNT(*) FROM semantic_variant_records WHERE cache_namespace = 'team_beta'"))
-            rb_check = {
-                "quality_checks_disabled_reported": (await w0.get("/health")).json()["quality_policy"]["enabled"] is False,
-                "artifact_verifier_still_blocked_invalid_json": r_bad_json.json().get("admission_status") == "REJECT" and sem_after_rb == 0,
-            }
+                exact_after_rb_json = int(await conn.fetchval("SELECT COUNT(*) FROM cache_entries WHERE cache_namespace = 'team_beta'"))
+                sem_after_rb_json = int(await conn.fetchval("SELECT COUNT(*) FROM semantic_variant_records WHERE cache_namespace = 'team_beta'"))
+
+            # 2. While disabled, defective responses enter cache stamped NOT_EVALUATED (never PASS)
+            r_rb_qual01 = await w0.post(
+                "/query",
+                json={"prompt": qual01_item["query"], "temperature": 0.0, "max_tokens": 256},
+                headers=headers_beta,
+            )
+            r_rb_qual02 = await w0.post(
+                "/query",
+                json={"prompt": qual02_item["query"], "temperature": 0.0, "max_tokens": 256},
+                headers=headers_beta,
+            )
+            r_rb_bf = await w0.post(
+                "/query",
+                json={"prompt": qual_bf_item["query"], "temperature": 0.0, "max_tokens": 256},
+                headers=headers_beta,
+            )
+            # Backfill manager MUST refuse to run while quality checks are disabled
+            disabled_mgr = PostgresQualityLifecycleManager(
+                cluster.workers[0]["pool"],
+                assessor=cluster.workers[0]["core"].quality_assessor,
+            )
+            backfill_refused = False
+            try:
+                await disabled_mgr.revalidate_entries(namespace="team_beta")
+            except RuntimeError:
+                backfill_refused = True
+            health_disabled = (await w0.get("/health")).json()["quality_policy"]["enabled"] is False
+    finally:
+        os.environ.pop("RESPONSE_QUALITY_CHECKS_ENABLED", None)
+
+    # 3. Re-enable quality checks cleanly without wiping Postgres tables: must NOT serve rollback defective rows
+    os.environ["RESPONSE_QUALITY_CHECKS_ENABLED"] = "true"
+    try:
+        prov_reenabled = Stage310ControlledProvider(
+            delay_ms=5.0,
+            response_map={
+                qual01_item["query"]: by_id["ALGO-BS-COMPLETE-ITER"]["response"],
+                qual02_item["paraphrase"]: by_id["SQL-SAFE-ASYNCPG"]["response"],
+            },
+        )
+        async with IndependentWorkerCluster(
+            db_url=db_url,
+            provider=prov_reenabled,
+            semantic_enabled=True,
+            cache_enabled=True,
+            dsf_enabled=True,
+            shared_embedder=shared_embedder,
+        ) as cluster_on:
+            w0_on = cluster_on.workers[0]["client"]
+            # Exact repeat of QUAL-01 rollback entry MUST be blocked by revalidation
+            r_re_exact = await w0_on.post(
+                "/query",
+                json={"prompt": qual01_item["query"], "temperature": 0.0, "max_tokens": 256},
+                headers=headers_beta,
+            )
+            # Semantic paraphrase of QUAL-02 rollback entry MUST be blocked by revalidation
+            r_re_sem = await w0_on.post(
+                "/query",
+                json={"prompt": qual02_item["paraphrase"], "temperature": 0.0, "max_tokens": 256},
+                headers=headers_beta,
+            )
+            # Backfill manager cleans up remaining NOT_EVALUATED defective rollback entry (`qual_bf_item`)
+            enabled_mgr = PostgresQualityLifecycleManager(
+                cluster_on.workers[0]["pool"],
+                assessor=cluster_on.workers[0]["core"].quality_assessor,
+            )
+            re_backfill_rep = await enabled_mgr.revalidate_entries(namespace="team_beta", dry_run=False)
+            async with cluster_on.workers[0]["pool"].acquire() as conn:
+                not_eval_remaining = int(
+                    await conn.fetchval(
+                        "SELECT COUNT(*) FROM cache_entries WHERE cache_namespace = 'team_beta' AND metadata->'quality_assurance'->>'status' = 'NOT_EVALUATED'"
+                    )
+                )
+
+        rb_check = {
+            "quality_checks_disabled_reported": health_disabled,
+            "invalid_json_exact_rows": exact_after_rb_json,
+            "invalid_json_semantic_rows": sem_after_rb_json,
+            "artifact_verifier_still_blocked_invalid_json": (
+                r_bad_json.json().get("admission_status") == "REJECT"
+                and not r_bad_json_repeat.json().get("cached")
+                and exact_after_rb_json == 0
+                and sem_after_rb_json == 0
+            ),
+            "rollback_admitted_status": r_rb_qual01.json().get("admission_status"),
+            "rollback_admitted_qual02_status": r_rb_qual02.json().get("admission_status"),
+            "rollback_admitted_backfill_target_status": r_rb_bf.json().get("admission_status"),
+            "rollback_backfill_refused_while_disabled": backfill_refused,
+            "rollback_reenable_exact_blocked": not r_re_exact.json().get("cached"),
+            "rollback_reenable_semantic_blocked": not r_re_sem.json().get("cached"),
+            "reenabled_backfill_quarantined_rollback_defective": (
+                re_backfill_rep.exact_quarantined_or_deleted >= 1
+                and re_backfill_rep.semantic_excluded_or_deleted >= 1
+                and not_eval_remaining == 0
+            ),
+        }
     finally:
         os.environ.pop("RESPONSE_QUALITY_CHECKS_ENABLED", None)
 
