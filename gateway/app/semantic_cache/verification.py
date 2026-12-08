@@ -338,6 +338,7 @@ class ResponseArtifactVerifier:
         completion_tokens: int = 0,
         request_max_tokens: Optional[int] = None,
         request_extra_metadata: Optional[Dict[str, Any]] = None,
+        enforce_context_uncertainty: bool = True,
     ) -> ResponseVerificationResult:
         raw_text = response_text if isinstance(response_text, str) else ""
         stripped = raw_text.strip()
@@ -644,7 +645,7 @@ class ResponseArtifactVerifier:
             )
 
         req_ctx = getattr(request_metadata, "context_contract", None)
-        if req_ctx is not None and req_ctx.context_class == ContextClass.CONTEXT_UNCERTAIN:
+        if enforce_context_uncertainty and req_ctx is not None and req_ctx.context_class == ContextClass.CONTEXT_UNCERTAIN:
             code = CompatibilityReasonCode.ADMISSION_REJECTED_CONTEXT_UNCERTAIN
             return ResponseVerificationResult(
                 status=VerificationStatus.UNCERTAIN,

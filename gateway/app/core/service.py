@@ -463,6 +463,7 @@ class IntelliCacheCore:
                     request_metadata=req_meta,
                     query_text=query_text,
                     request_extra_metadata=req_extra,
+                    enforce_context_uncertainty=False,
                 )
             except Exception as exc:
                 collector.record_admission_outcome(ns, AdmissionStatus.UNCERTAIN.value)
@@ -552,6 +553,7 @@ class IntelliCacheCore:
                 completion_tokens=int(completion_tokens),
                 request_max_tokens=request_max_tokens,
                 request_extra_metadata=req_extra,
+                enforce_context_uncertainty=False,
             )
         except Exception as exc:
             ver_res = ResponseVerificationResult(
