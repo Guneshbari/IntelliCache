@@ -359,6 +359,10 @@ class EvidenceAuthority:
         quality_status: Optional[str] = None,
     ) -> CompatibilityEvidence:
         """Mints cryptographically bound curated evidence for offline/operator evaluations."""
+        if quality_status is not None and str(quality_status).strip().upper() != "PASS":
+            raise ValueError(
+                f"Cannot mint curated evidence claiming quality status {quality_status!r}; omit quality_status when not PASS."
+            )
         bound_vis: Optional[str] = None
         bound_owner: Optional[str] = None
         if visibility is not None or owner_principal_id is not None:

@@ -29,7 +29,10 @@ from .contracts import (
     MetadataStatus,
     SUPPORTED_SCHEMA_VERSIONS,
     SemanticCompatibilityMetadata,
+    TRUSTED_CURATED_EVIDENCE_ID,
+    TRUSTED_RESPONSE_VERIFIER_ID,
     TaskKind,
+    VerificationStatus,
 )
 from .context import (
     ContextAssessment,
@@ -43,6 +46,7 @@ from .quality import (
     QualityStatus,
     ResponseQualityAssessor,
 )
+from .verification import ResponseArtifactVerifier
 from ..privacy import (
     CACHE_VISIBILITY_PRIVATE,
     CACHE_VISIBILITY_UNKNOWN,
@@ -147,6 +151,7 @@ class SemanticCachePolicy:
         retrieval_budget: int = 25,
         evidence_authority: Optional[EvidenceAuthority] = None,
         quality_assessor: Optional[ResponseQualityAssessor] = None,
+        verifier: Optional[ResponseArtifactVerifier] = None,
     ):
         self.min_similarity = float(min_similarity)
         self.min_margin = float(min_margin)
@@ -156,6 +161,7 @@ class SemanticCachePolicy:
         self.extractor = extractor or CompatibilityExtractor()
         self.evidence_authority = evidence_authority or get_default_evidence_authority()
         self.quality_assessor = quality_assessor or ResponseQualityAssessor()
+        self.verifier = verifier or ResponseArtifactVerifier()
         self._last_evaluation_diagnostics: Optional[Dict[str, Any]] = None
 
     def check_eligibility(self, request: GenerationRequest) -> EligibilityResult:
@@ -573,7 +579,48 @@ class SemanticCachePolicy:
                     },
                 )
 
-        # Stage 3.12: Mandatory response quality policy check on serve (never blindly trust pre-3.12 or un-stamped entries)
+        # Serving-time artifact verification for unverified or stale-verifier candidates
+        has_current_verified_artifact = bool(
+            cand_ev is not None
+            and cand_ev.evidence_tier == EVIDENCE_TIER_RESPONSE_VERIFIED
+            and (
+                cand_ev.source == TRUSTED_CURATED_EVIDENCE_ID
+                or (
+                    cand_ev.source == TRUSTED_RESPONSE_VERIFIER_ID
+                    and cand_ev.verifier_version == self.verifier.VERIFIER_VERSION
+                    and cand_ev.has_bound_signature()
+                )
+            )
+        )
+        if decision.is_compatible and not has_current_verified_artifact:
+            try:
+                req_extra = getattr(request, "metadata", None)
+                ver_res = self.verifier.verify(
+                    response_text=candidate.cached_response or "",
+                    request_metadata=req_meta,
+                    query_text=extract_effective_user_query(request),
+                    request_extra_metadata=req_extra if isinstance(req_extra, dict) else None,
+                )
+            except Exception as exc:
+                return CompatibilityDecision(
+                    status=CompatibilityStatus.UNCERTAIN,
+                    reason_code=CompatibilityReasonCode.VALIDATOR_EXCEPTION,
+                    message=f"{CompatibilityReasonCode.VALIDATOR_EXCEPTION}: Serving artifact verification failed: {exc}",
+                    dimension="artifact_verification",
+                )
+            if not ver_res.is_verified:
+                return CompatibilityDecision(
+                    status=(
+                        CompatibilityStatus.INCOMPATIBLE
+                        if ver_res.status == VerificationStatus.FAILED
+                        else CompatibilityStatus.UNCERTAIN
+                    ),
+                    reason_code=ver_res.reason_code,
+                    message=ver_res.message,
+                    dimension="artifact_verification",
+                )
+
+        # Stage 3.12: Mandatory response quality policy check on serve (never blindly trust pre-3.12, un-stamped, or unsigned entries)
         if decision.is_compatible and self.quality_assessor.config.enabled:
             active_policy_ver = self.quality_assessor.config.policy_version
             qa_meta = meta_dict.get("quality_assurance") if isinstance(meta_dict.get("quality_assurance"), dict) else None
@@ -582,12 +629,12 @@ class SemanticCachePolicy:
                 and qa_meta.get("policy_version") == active_policy_ver
                 and qa_meta.get("status") == QualityStatus.PASS.value
             )
-            bound_quality_ok = True
-            if cand_ev is not None and cand_ev.evidence_tier == EVIDENCE_TIER_RESPONSE_VERIFIED:
-                bound_quality_ok = bool(
-                    cand_ev.quality_policy_version == active_policy_ver
-                    and cand_ev.quality_status == QualityStatus.PASS.value
-                )
+            bound_quality_ok = bool(
+                cand_ev is not None
+                and cand_ev.evidence_tier == EVIDENCE_TIER_RESPONSE_VERIFIED
+                and cand_ev.quality_policy_version == active_policy_ver
+                and cand_ev.quality_status == QualityStatus.PASS.value
+            )
             if not (stamp_ok and bound_quality_ok):
                 q_dec = self.quality_assessor.assess_request(
                     request=request,

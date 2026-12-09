@@ -15,6 +15,7 @@ import json
 from typing import Any, Dict, List, Optional, Tuple
 
 from .compatibility import CompatibilityExtractor
+from .context import contains_sensitive_material
 from .contracts import (
     CURRENT_SCHEMA_VERSION,
     MetadataStatus,
@@ -531,10 +532,6 @@ class PostgresQualityLifecycleManager:
                 for row in rows:
                     report.semantic_inspected += 1
                     meta = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else dict(row["metadata"] or {})
-                    qa = meta.get("quality_assurance") if isinstance(meta.get("quality_assurance"), dict) else None
-                    if qa and qa.get("policy_version") == policy_ver and qa.get("status") == QualityStatus.PASS.value:
-                        report.semantic_already_compliant += 1
-                        continue
                     resp_txt = row["exact_response"] or ""
                     if not resp_txt.strip():
                         report.semantic_excluded_or_deleted += 1
@@ -542,14 +539,57 @@ class PostgresQualityLifecycleManager:
                         meta["legacy_excluded_reason"] = "missing_exact_response_for_quality_backfill"
                         sem_updates.append((row["id"], json.dumps(meta)))
                         continue
-                    q_dec = self.assessor.assess(query_text=row["query_text"] or "", response_text=resp_txt)
+                    if contains_sensitive_material(resp_txt):
+                        report.semantic_excluded_or_deleted += 1
+                        meta["legacy_excluded"] = True
+                        meta["legacy_excluded_reason"] = "sensitive_material_detected"
+                        sem_updates.append((row["id"], json.dumps(meta)))
+                        continue
+                    qa = meta.get("quality_assurance") if isinstance(meta.get("quality_assurance"), dict) else None
+                    art = meta.get("artifact_verification") if isinstance(meta.get("artifact_verification"), dict) else None
+                    has_valid_art = bool(
+                        art
+                        and art.get("status") == "VERIFIED"
+                        and art.get("verifier_version") == self.verifier.VERIFIER_VERSION
+                    )
+                    if qa and qa.get("policy_version") == policy_ver and qa.get("status") == QualityStatus.PASS.value and has_valid_art:
+                        report.semantic_already_compliant += 1
+                        continue
+                    known_q = row["query_text"] or ""
+                    req_meta = self.extractor.extract_from_text(
+                        text=known_q or "Technical response",
+                        provider="groq",
+                        model="llama-3.3-70b-versatile",
+                        temperature=0.0,
+                        configured_model="nomic-embed-text",
+                    )
+                    ver_res = self.verifier.verify(
+                        response_text=resp_txt,
+                        request_metadata=req_meta,
+                        query_text=known_q,
+                        enforce_context_uncertainty=bool(known_q),
+                    )
+                    q_dec = self.assessor.assess(query_text=known_q, response_text=resp_txt)
                     meta["quality_assurance"] = q_dec.to_metadata_stamp()
-                    if q_dec.should_admit(self.assessor.config.fail_closed_on_uncertain):
+                    if ver_res.is_verified and q_dec.should_admit(self.assessor.config.fail_closed_on_uncertain):
                         report.semantic_revalidated_pass += 1
+                        if not has_valid_art:
+                            meta["artifact_verification"] = {
+                                "verifier_version": ver_res.verifier_version,
+                                "status": ver_res.status.value,
+                                "reason_code": ver_res.reason_code.value,
+                                "truncation_status": ver_res.truncation_status.value,
+                                "verified_output_format": ver_res.verified_output_format,
+                                "verified_schema_digest": ver_res.verified_schema_digest,
+                                "verified_constraints": list(ver_res.verified_constraints),
+                            }
                     else:
                         report.semantic_excluded_or_deleted += 1
                         meta["legacy_excluded"] = True
-                        meta["legacy_excluded_reason"] = f"quality_{q_dec.status.value.lower()}:{q_dec.reason_code.value}"
+                        if not ver_res.is_verified:
+                            meta["legacy_excluded_reason"] = f"artifact_{ver_res.reason_code.value}"
+                        else:
+                            meta["legacy_excluded_reason"] = f"quality_{q_dec.status.value.lower()}:{q_dec.reason_code.value}"
                     sem_updates.append((row["id"], json.dumps(meta)))
 
                 if not dry_run and sem_updates:
@@ -583,16 +623,35 @@ class PostgresQualityLifecycleManager:
             for row in exact_rows:
                 report.exact_inspected += 1
                 meta = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else dict(row["metadata"] or {})
+                resp_txt = row["response"] or ""
+                if contains_sensitive_material(resp_txt):
+                    report.exact_quarantined_or_deleted += 1
+                    if delete_defective_exact:
+                        exact_deletes.append(row["id"])
+                    else:
+                        exact_updates.append((row["id"], json.dumps(meta)))
+                    continue
                 qa = meta.get("quality_assurance") if isinstance(meta.get("quality_assurance"), dict) else None
-                if qa and qa.get("policy_version") == policy_ver and qa.get("status") == QualityStatus.PASS.value:
+                art = meta.get("artifact_verification") if isinstance(meta.get("artifact_verification"), dict) else None
+                has_valid_art = bool(
+                    art
+                    and art.get("status") == "VERIFIED"
+                    and art.get("verifier_version") == self.verifier.VERIFIER_VERSION
+                )
+                if (
+                    qa
+                    and qa.get("policy_version") == policy_ver
+                    and qa.get("status") == QualityStatus.PASS.value
+                    and has_valid_art
+                ):
                     report.exact_already_compliant += 1
                     continue
-                resp_txt = row["response"] or ""
                 known_q = row["known_query"] or ""
                 ver_ok = True
-                if known_q:
+                ver_res = None
+                if ver_ok:
                     req_meta = self.extractor.extract_from_text(
-                        text=known_q,
+                        text=known_q or "Technical response",
                         provider="groq",
                         model="llama-3.3-70b-versatile",
                         temperature=0.0,
@@ -602,6 +661,7 @@ class PostgresQualityLifecycleManager:
                         response_text=resp_txt,
                         request_metadata=req_meta,
                         query_text=known_q,
+                        enforce_context_uncertainty=bool(known_q),
                     )
                     ver_ok = ver_res.is_verified
                 q_dec = self.assessor.assess(
@@ -611,6 +671,16 @@ class PostgresQualityLifecycleManager:
                 if ver_ok and q_dec.should_admit(self.assessor.config.fail_closed_on_uncertain):
                     report.exact_revalidated_pass += 1
                     meta["quality_assurance"] = q_dec.to_metadata_stamp()
+                    if ver_res is not None and not has_valid_art:
+                        meta["artifact_verification"] = {
+                            "verifier_version": ver_res.verifier_version,
+                            "status": ver_res.status.value,
+                            "reason_code": ver_res.reason_code.value,
+                            "truncation_status": ver_res.truncation_status.value,
+                            "verified_output_format": ver_res.verified_output_format,
+                            "verified_schema_digest": ver_res.verified_schema_digest,
+                            "verified_constraints": list(ver_res.verified_constraints),
+                        }
                     exact_updates.append((row["id"], json.dumps(meta)))
                 else:
                     report.exact_quarantined_or_deleted += 1

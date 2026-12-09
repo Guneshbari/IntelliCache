@@ -52,7 +52,7 @@ from ..core.contracts import (
     normalize_principal_id,
 )
 from ..core.errors import sanitize_error_message
-from ..core.fingerprinting import generate_fingerprint
+from ..core.fingerprinting import derive_variant_exact_fingerprint, generate_fingerprint
 from ..embeddings.contracts import EmbeddingTask
 from ..embeddings.interfaces import EmbeddingProvider
 from ..metrics import RuntimeMetricsCollector, get_metrics_collector
@@ -647,12 +647,16 @@ class SemanticCacheService(BaseSemanticCache):
         raw_vis = normalize_cache_visibility(getattr(request, "visibility", CACHE_VISIBILITY_PRIVATE))
         effective_fp = (getattr(result, "fingerprint", None) or "").strip()
         if not effective_fp:
-            effective_fp = generate_fingerprint(
+            base_fp = generate_fingerprint(
                 messages=request.messages,
                 model=request.model,
                 temperature=request.temperature,
                 max_tokens=request.max_tokens,
                 provider=request.provider,
+            )
+            effective_fp = derive_variant_exact_fingerprint(
+                base_fp,
+                getattr(request, "metadata", None),
             )
 
         scope = resolve_context_cache_scope(request, ctx_eval, effective_fp)

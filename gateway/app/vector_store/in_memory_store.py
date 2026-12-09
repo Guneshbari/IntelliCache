@@ -412,6 +412,31 @@ class InMemoryVectorStore(BaseVectorStore):
                 self._record_versions.pop(k, None)
             return len(keys_to_delete)
 
+    async def clear_all(
+        self,
+        *,
+        visibility: Optional[str] = None,
+        principal_id: Optional[str] = None,
+    ) -> int:
+        """Deletes vector records across all namespaces (optionally scoped by visibility and principal)."""
+        norm_vis = normalize_cache_visibility(visibility) if visibility is not None else None
+        norm_p = normalize_principal_id(principal_id)
+        if visibility is not None and norm_vis == CACHE_VISIBILITY_UNKNOWN:
+            return 0
+        if principal_id is not None and norm_p is None:
+            return 0
+        async with self._lock:
+            keys_to_delete = [
+                k for k, rec in self._records.items()
+                if (norm_vis is None or rec.visibility == norm_vis)
+                and (principal_id is None or rec.owner_principal_id == norm_p)
+            ]
+            for k in keys_to_delete:
+                del self._records[k]
+                self._record_timestamps.pop(k, None)
+                self._record_versions.pop(k, None)
+            return len(keys_to_delete)
+
     async def get_record_count(self, namespace: Optional[str] = None) -> int:
         """Returns the number of active vector records in the store."""
         async with self._lock:

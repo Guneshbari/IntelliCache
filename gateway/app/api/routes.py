@@ -1086,6 +1086,9 @@ async def execute_query(
                                     is_multi_turn=is_multi,
                                     actual_response_text=full_text if full_text else None,
                                     bypass_cache=effective_bypass_cache,
+                                    visibility=caller.visibility,
+                                    principal_id=caller.principal_id,
+                                    allow_shared_reads=caller.allow_shared_reads,
                                 )
                                 shadow_svc.enqueue(shadow_task)
                             except Exception as shadow_err:

@@ -832,12 +832,18 @@ def create_app() -> FastAPI:
             principal_id=clear_principal,
         )
         vec_store = getattr(request.app.state, "vector_store", None)
-        if vec_store is not None and ns_arg is not None:
-            await vec_store.clear(
-                namespace=ns_arg,
-                visibility=clear_vis,
-                principal_id=clear_principal,
-            )
+        if vec_store is not None:
+            if ns_arg is not None:
+                await vec_store.clear(
+                    namespace=ns_arg,
+                    visibility=clear_vis,
+                    principal_id=clear_principal,
+                )
+            elif hasattr(vec_store, "clear_all"):
+                await vec_store.clear_all(
+                    visibility=clear_vis,
+                    principal_id=clear_principal,
+                )
         return {
             "status": "ok",
             "message": f"Query cache namespace '{target_ns}' cleared successfully.",

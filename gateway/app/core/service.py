@@ -54,11 +54,13 @@ from ..semantic_cache.interfaces import BaseSemanticCache
 
 
 from ..semantic_cache.compatibility import CompatibilityExtractor, extract_effective_user_query
-from ..semantic_cache.context import ScopeResolution, analyze_request_context, resolve_context_cache_scope
+from ..semantic_cache.context import ScopeResolution, analyze_request_context, contains_sensitive_material, resolve_context_cache_scope
 from ..semantic_cache.contracts import (
     AdmissionDecision,
     AdmissionStatus,
     CompatibilityReasonCode,
+    ConstraintItem,
+    MetadataStatus,
     ResponseVerificationResult,
     TruncationStatus,
     VerificationStatus,
@@ -430,6 +432,11 @@ class IntelliCacheCore:
         """
         meta = getattr(cached_entry, "metadata", None)
         response_txt = getattr(cached_entry, "response", "") or ""
+        if contains_sensitive_material(response_txt):
+            collector.record_admission_outcome(ns, AdmissionStatus.REJECT.value)
+            logger.info("Exact cache serving blocked due to sensitive material in response for ns='%s'.", ns)
+            return False
+
         req_extra = request.metadata if isinstance(getattr(request, "metadata", None), dict) else None
         query_text = extract_effective_user_query(request)
         req_meta = None
@@ -455,9 +462,64 @@ class IntelliCacheCore:
                 or (isinstance(av, dict) and av.get("verified_schema_digest") == expected_schema_digest)
             )
         )
-        if not (av_ok and schema_stamp_ok):
+        req_contract_stamp_ok = False
+        if av_ok and schema_stamp_ok:
             try:
                 req_meta = self._extract_request_metadata_safe(request)
+                out_fmt_dim = req_meta.dimensions.get("output_format")
+                out_c_dim = req_meta.dimensions.get("output_constraints")
+                fmt_ok = True
+                if out_fmt_dim is not None:
+                    if out_fmt_dim.status == MetadataStatus.UNKNOWN:
+                        fmt_ok = False
+                    elif out_fmt_dim.status == MetadataStatus.KNOWN:
+                        expected_fmt = str(out_fmt_dim.value).strip().lower()
+                        fmt_ok = av.get("verified_output_format") == expected_fmt
+                constraints_ok = True
+                if out_c_dim is not None:
+                    if out_c_dim.status == MetadataStatus.UNKNOWN:
+                        constraints_ok = False
+                    elif out_c_dim.status == MetadataStatus.KNOWN and isinstance(out_c_dim.value, list):
+                        stamped_constraints = {str(x) for x in (av.get("verified_constraints") or ())}
+                        for raw_item in out_c_dim.value:
+                            c_item = raw_item if isinstance(raw_item, ConstraintItem) else ConstraintItem.from_dict(raw_item)
+                            if c_item.key == "strict_format" and c_item.value == "json_only":
+                                if "strict_format=json_only" not in stamped_constraints:
+                                    constraints_ok = False
+                                    break
+                            elif c_item.key == "markup" and c_item.value == "no_markdown":
+                                if "markup=no_markdown" not in stamped_constraints:
+                                    constraints_ok = False
+                                    break
+                            elif c_item.key == "code_only":
+                                if "code_only=true" not in stamped_constraints:
+                                    constraints_ok = False
+                                    break
+                            elif c_item.key in ("max_words", "max_chars"):
+                                lim = self.artifact_verifier._parse_positive_int(c_item.value)
+                                if lim is None or f"{c_item.key}={lim}" not in stamped_constraints:
+                                    constraints_ok = False
+                                    break
+                            elif c_item.key == "required_keys":
+                                keys = sorted({k.strip() for k in str(c_item.value).split(",") if k.strip()})
+                                if not keys or f"required_keys={','.join(keys)}" not in stamped_constraints:
+                                    constraints_ok = False
+                                    break
+                            elif c_item.key == "schema_adherence":
+                                if not av.get("verified_schema_digest"):
+                                    constraints_ok = False
+                                    break
+                            else:
+                                constraints_ok = False
+                                break
+                req_contract_stamp_ok = fmt_ok and constraints_ok
+            except Exception:
+                req_contract_stamp_ok = False
+
+        if not (av_ok and schema_stamp_ok and req_contract_stamp_ok):
+            try:
+                if req_meta is None:
+                    req_meta = self._extract_request_metadata_safe(request)
                 ver_res = self.artifact_verifier.verify(
                     response_text=response_txt,
                     request_metadata=req_meta,
@@ -628,6 +690,9 @@ class IntelliCacheCore:
                 if q_dec.status == QualityStatus.REJECT
                 else AdmissionStatus.UNCERTAIN
             )
+            collector.record_admission_outcome(ns, adm_status.value)
+            if self.semantic_cache is not None:
+                collector.record_semantic_admission_outcome(ns, accepted=False)
             adm_code = (
                 CompatibilityReasonCode.ADMISSION_REJECTED_VERIFICATION
                 if q_dec.reason_code == QualityReasonCode.QUALITY_REJECTED_TRUNCATED_RESPONSE
@@ -1245,12 +1310,13 @@ class IntelliCacheCore:
             write_latency_ms = (time.perf_counter() - write_start) * 1000.0
             collector.record_latency(ns, "exact_cache_write_latency_ms", write_latency_ms)
             collector.record_cache_write_failure(ns)
+            if has_dist_lease:
+                skip_semantic_indexing = True
             if use_atomic_pg:
                 collector.record_distributed_singleflight_coordination_error(
                     ns,
                     category=classify_coordination_error(write_err),
                 )
-                skip_semantic_indexing = True
             logger.warning(
                 "Exact cache write failed for namespace='%s': %s",
                 ns,
