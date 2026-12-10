@@ -21,7 +21,7 @@ from pathlib import Path
 import re
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlsplit
 
 import asyncpg
@@ -262,6 +262,76 @@ class TestWP403LegacyProviderAndPolicyFailClosed(unittest.TestCase):
             self.assertEqual(decision.reason_code, CompatibilityReasonCode.INVALID_METADATA_FORMAT)
 
 
+class TestWP402ShadowBackfillProviderValidation(unittest.IsolatedAsyncioTestCase):
+    """WP 4.0.2 follow-up: backfill_shadow_candidates_from_cache rejects embedding-only and invalid providers."""
+
+    async def test_shadow_backfill_skips_all_embedding_only_and_invalid_providers(self):
+        embedder = DeterministicMockEmbeddingProvider(dimensions=8)
+        policy = SemanticCachePolicy(configured_model=embedder.model_name)
+
+        invalid_providers = ("ollama", "fastembed", "local", "unknown", "", "custom_unregistered")
+        rows = [
+            {
+                "cache_namespace": "default",
+                "fingerprint": f"fp-{idx}",
+                "query_text": f"How do I sort list {idx} in Python?",
+                "response": "Use `sorted(items)`.",
+                "generation_provider": prov,
+                "generation_model": "llama-3.3-70b-versatile",
+                "exact_metadata": {},
+                "prompt_tokens": 10,
+                "completion_tokens": 10,
+                "total_tokens": 20,
+                "latency_ms": 12.0,
+                "visibility": CACHE_VISIBILITY_TENANT_SHARED,
+                "owner_principal_id": None,
+            }
+            for idx, prov in enumerate(invalid_providers)
+        ]
+        rows.append(
+            {
+                "cache_namespace": "default",
+                "fingerprint": "fp-valid-groq",
+                "query_text": "How do I reverse a string cleanly in Python?",
+                "response": "Use `s[::-1]`.",
+                "generation_provider": "groq",
+                "generation_model": "llama-3.3-70b-versatile",
+                "exact_metadata": {},
+                "prompt_tokens": 10,
+                "completion_tokens": 10,
+                "total_tokens": 20,
+                "latency_ms": 12.0,
+                "visibility": CACHE_VISIBILITY_TENANT_SHARED,
+                "owner_principal_id": None,
+            }
+        )
+
+        mock_conn = AsyncMock()
+        mock_conn.fetchval.return_value = False
+        mock_conn.fetch.return_value = rows
+        mock_pool = MagicMock()
+        mock_pool.acquire.return_value.__aenter__.return_value = mock_conn
+
+        shadow_store = InMemoryVectorStore(dimensions=8)
+        imported = await backfill_shadow_candidates_from_cache(
+            db_pool=mock_pool,
+            shadow_vector_store=shadow_store,
+            embedding_provider=embedder,
+            policy=policy,
+            namespace="default",
+            limit=50,
+        )
+        self.assertEqual(imported, 1)
+        stored = await shadow_store.search(
+            (await embedder.embed("How do I reverse a string cleanly in Python?")).vector,
+            model=embedder.model_name,
+            visibility=CACHE_VISIBILITY_TENANT_SHARED,
+            top_k=10,
+        )
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0].fingerprint, "fp-valid-groq")
+
+
 class TestWP404DatabasePoolConfigValidation(unittest.TestCase):
     """WP 4.0.4: Database pool bounds must validate deterministically at configuration startup."""
 
@@ -454,6 +524,39 @@ class TestWP402AndWP403PostgresIntegration(unittest.IsolatedAsyncioTestCase):
                     owner_principal_id="principal_bob",
                 )
             )
+
+            # 7. Shared entries with embedding-only providers ('ollama', 'fastembed', 'local') -> must be skipped
+            for emb_only in ("ollama", "fastembed", "local"):
+                emb_fp = derive_scoped_exact_key(
+                    f"stage4_emb_only_{emb_only}", CACHE_VISIBILITY_TENANT_SHARED, None
+                )
+                await cache.set(
+                    emb_fp,
+                    CacheEntry(
+                        response="Use `set(items)` in Python.",
+                        model="llama-3.3-70b-versatile",
+                        provider=emb_only,
+                        usage=UsageMetrics(6, 6, 12),
+                        latency_ms=8.0,
+                        visibility=CACHE_VISIBILITY_TENANT_SHARED,
+                    ),
+                    namespace=ns,
+                )
+                await vec_store.upsert(
+                    VectorRecord(
+                        cache_namespace=ns,
+                        fingerprint=emb_fp,
+                        query_text=f"How do I deduplicate a list using {emb_only} helper in Python?",
+                        model=embedder.model_name,
+                        vector=(
+                            await embedder.embed(
+                                f"How do I deduplicate a list using {emb_only} helper in Python?"
+                            )
+                        ).vector,
+                        metadata={"schema_version": 3},
+                        visibility=CACHE_VISIBILITY_TENANT_SHARED,
+                    )
+                )
 
             imported = await backfill_shadow_candidates_from_cache(
                 db_pool=pool,

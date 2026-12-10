@@ -27,6 +27,7 @@ from ..metrics.collector import RuntimeMetricsCollector, get_metrics_collector
 from ..vector_store.contracts import VectorRecord, VectorSearchResult
 from ..vector_store.interfaces import BaseVectorStore
 from .context import contains_sensitive_material
+from .contracts import validate_llm_provider_identity
 from .service import SemanticCacheService, SemanticHit
 
 logger = logging.getLogger("intellicache.gateway.semantic_cache.shadow")
@@ -918,12 +919,16 @@ async def backfill_shadow_candidates_from_cache(
             or ""
         ).strip()
 
-        if has_provider_col and (not raw_provider or raw_provider.lower() == "unknown"):
-            continue
+        if has_provider_col or raw_provider:
+            norm_provider, provider_err = validate_llm_provider_identity(raw_provider)
+            if provider_err is not None:
+                continue
+            provider_val = norm_provider
+        else:
+            provider_val = "groq"
+
         if has_model_col and (not raw_model or raw_model.lower() == "unknown"):
             continue
-
-        provider_val = raw_provider or "groq"
         model_val = raw_model or getattr(policy, "configured_model", "default")
         try:
             temp_val = float(gen_contract.get("temperature", 0.0))

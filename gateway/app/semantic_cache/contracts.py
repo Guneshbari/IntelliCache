@@ -1427,3 +1427,37 @@ class SemanticCacheStats:
             "quality_checks_uncertain": self.quality_checks_uncertain,
             "quality_serving_blocked": self.quality_serving_blocked,
         }
+
+
+EMBEDDING_ONLY_PROVIDERS = frozenset({"ollama", "fastembed", "local"})
+
+
+def get_registered_llm_providers() -> frozenset[str]:
+    """Returns lowercased LLM provider names registered with ProviderFactory."""
+    try:
+        from ..providers.factory import ProviderFactory
+
+        registered = {name.strip().lower() for name in ProviderFactory._registry.keys()}
+        registered.add("mock")
+        return frozenset(registered)
+    except Exception:
+        return frozenset({"groq", "mock"})
+
+
+def validate_llm_provider_identity(
+    raw_provider: Optional[str],
+    *,
+    require_registered: bool = True,
+) -> Tuple[str, Optional[str]]:
+    """
+    Validates persisted generation provider identity without inventing Groq defaults.
+    Returns (normalized_provider_or_unknown, rejection_reason_or_none).
+    """
+    cleaned = str(raw_provider or "").strip().lower()
+    if not cleaned or cleaned == "unknown":
+        return "unknown", "missing_or_unknown_llm_provider"
+    if cleaned in EMBEDDING_ONLY_PROVIDERS:
+        return cleaned, "embedding_only_provider_not_llm"
+    if require_registered and cleaned not in get_registered_llm_providers():
+        return cleaned, "unregistered_llm_provider"
+    return cleaned, None

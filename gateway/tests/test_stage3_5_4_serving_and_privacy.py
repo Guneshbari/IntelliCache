@@ -1478,8 +1478,12 @@ class TestStage354HttpAndScenarios(unittest.TestCase):
                     await conn.execute("DELETE FROM semantic_variant_records WHERE cache_namespace = 'scen_e_alpha'")
                     await conn.execute("DELETE FROM vector_records WHERE cache_namespace = 'scen_e_alpha'")
                     await conn.execute("DELETE FROM cache_entries WHERE cache_namespace = 'scen_e_alpha'")
+                    await conn.execute(
+                        "TRUNCATE TABLE semantic_runtime_namespace_overrides, semantic_runtime_control CASCADE"
+                    )
             finally:
                 await pool.close()
+                reset_semantic_serving_controller()
 
         try:
             asyncio.run(_probe_and_clean())

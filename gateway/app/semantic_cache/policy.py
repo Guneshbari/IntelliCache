@@ -33,6 +33,7 @@ from .contracts import (
     TRUSTED_RESPONSE_VERIFIER_ID,
     TaskKind,
     VerificationStatus,
+    validate_llm_provider_identity,
 )
 from .context import (
     ContextAssessment,
@@ -486,14 +487,12 @@ class SemanticCachePolicy:
             )
 
         gen_cand = cand_meta.generation_contract
-        cand_provider_norm = str(gen_cand.provider or "").strip().lower()
+        _, cand_provider_err = validate_llm_provider_identity(
+            gen_cand.provider,
+            require_registered=False,
+        )
         cand_model_norm = str(gen_cand.model or "").strip().lower()
-        if (
-            not cand_provider_norm
-            or cand_provider_norm in ("unknown", "ollama", "fastembed", "local")
-            or not cand_model_norm
-            or cand_model_norm == "unknown"
-        ):
+        if cand_provider_err is not None or not cand_model_norm or cand_model_norm == "unknown":
             code = CompatibilityReasonCode.INVALID_METADATA_FORMAT
             return CompatibilityDecision(
                 status=CompatibilityStatus.INCOMPATIBLE,

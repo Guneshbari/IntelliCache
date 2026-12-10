@@ -178,7 +178,7 @@ class TestStage371PostgresPlannerAndHNSW(unittest.IsolatedAsyncioTestCase):
             self.pool = await asyncpg.create_pool(dsn=self.db_url, min_size=2, max_size=6)
             await run_migrations(self.pool)
             await run_vector_migrations(self.pool, dimensions=self.vec_dim)
-            await reset_pg_tables(self.db_url)
+            await reset_pg_tables(self.db_url, include_runtime_control=True)
         except Exception as exc:
             if self.pool is not None:
                 await self.pool.close()
@@ -192,7 +192,10 @@ class TestStage371PostgresPlannerAndHNSW(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         if self.pool is not None:
-            await self.pool.close()
+            try:
+                await reset_pg_tables(self.db_url, include_runtime_control=True)
+            finally:
+                await self.pool.close()
 
     async def _run_unspecialized_prepared_explain(
         self,

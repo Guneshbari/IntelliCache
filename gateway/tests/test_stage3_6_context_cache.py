@@ -665,7 +665,10 @@ class TestStage36RealFastEmbedPostgresHttpEvaluation(unittest.IsolatedAsyncioTes
            and personal tenant_shared requests downgrade strictly to private owner scope
            across both streaming and non-streaming requests.
         """
-        await reset_pg_tables(self.db_url)
+        await reset_pg_tables(self.db_url, include_runtime_control=True)
+        reset_semantic_serving_controller()
+        self.addAsyncCleanup(reset_pg_tables, self.db_url, include_runtime_control=True)
+        self.addCleanup(reset_semantic_serving_controller)
         provider = ScriptedStage36Provider(delay_seconds=0.0, tag="RF_PG")
         env = {
             "CLIENT_API_TOKENS": json.dumps(DEFAULT_CLIENT_TOKENS),

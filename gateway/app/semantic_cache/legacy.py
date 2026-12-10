@@ -21,39 +21,11 @@ from .contracts import (
     MetadataStatus,
     SemanticCompatibilityMetadata,
     compute_variant_key,
+    validate_llm_provider_identity,
 )
 from .evidence import EvidenceAuthority, get_default_evidence_authority
 from .quality import QualityStatus, ResponseQualityAssessor
 from .verification import ResponseArtifactVerifier
-
-_EMBEDDING_ONLY_PROVIDERS = frozenset({"ollama", "fastembed", "local"})
-
-
-def _get_registered_llm_providers() -> frozenset[str]:
-    """Returns lowercased LLM provider names registered with ProviderFactory."""
-    try:
-        from ..providers.factory import ProviderFactory
-
-        registered = {name.strip().lower() for name in ProviderFactory._registry.keys()}
-        registered.add("mock")
-        return frozenset(registered)
-    except Exception:
-        return frozenset({"groq", "mock"})
-
-
-def _validate_legacy_llm_provider(raw_provider: Optional[str]) -> Tuple[str, Optional[str]]:
-    """
-    Validates persisted generation provider identity without inventing Groq defaults.
-    Returns (normalized_provider_or_unknown, rejection_reason_or_none).
-    """
-    cleaned = str(raw_provider or "").strip().lower()
-    if not cleaned or cleaned == "unknown":
-        return "unknown", "missing_or_unknown_llm_provider"
-    if cleaned in _EMBEDDING_ONLY_PROVIDERS:
-        return cleaned, "embedding_only_provider_not_llm"
-    if cleaned not in _get_registered_llm_providers():
-        return cleaned, "unregistered_llm_provider"
-    return cleaned, None
 
 
 def _row_field(row: Any, key: str, default: Any = None) -> Any:
@@ -176,7 +148,7 @@ def build_migrated_record_metadata(
     raw_provider = str(
         gen.get("provider") or base_meta.get("llm_provider") or exact_provider or ""
     ).strip()
-    provider, provider_err = _validate_legacy_llm_provider(raw_provider)
+    provider, provider_err = validate_llm_provider_identity(raw_provider)
     gen_model = str(
         gen.get("model") or base_meta.get("llm_model") or exact_model or ""
     ).strip() or "unknown"
@@ -633,7 +605,7 @@ class PostgresQualityLifecycleManager:
                         or _row_field(row, "exact_provider")
                         or ""
                     ).strip()
-                    sem_provider, provider_err = _validate_legacy_llm_provider(raw_provider)
+                    sem_provider, provider_err = validate_llm_provider_identity(raw_provider)
                     sem_gen_model = str(
                         gen_contract.get("model")
                         or meta.get("llm_model")
