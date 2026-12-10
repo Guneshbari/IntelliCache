@@ -1485,6 +1485,21 @@ class TestStage354HttpAndScenarios(unittest.TestCase):
                 await pool.close()
                 reset_semantic_serving_controller()
 
+        async def _teardown_scenario_e_state() -> None:
+            pool = await asyncpg.create_pool(db_url, min_size=1, max_size=2)
+            try:
+                async with pool.acquire() as conn:
+                    await conn.execute("DELETE FROM semantic_variant_records WHERE cache_namespace = 'scen_e_alpha'")
+                    await conn.execute("DELETE FROM vector_records WHERE cache_namespace = 'scen_e_alpha'")
+                    await conn.execute("DELETE FROM cache_entries WHERE cache_namespace = 'scen_e_alpha'")
+                    await conn.execute(
+                        "TRUNCATE TABLE semantic_runtime_namespace_overrides, semantic_runtime_control CASCADE"
+                    )
+            finally:
+                await pool.close()
+                reset_semantic_serving_controller()
+                reload_settings()
+
         try:
             asyncio.run(_probe_and_clean())
         except Exception as exc:
@@ -1566,7 +1581,7 @@ class TestStage354HttpAndScenarios(unittest.TestCase):
                         r_s_still = c2.post("/query", json={"prompt": "How to sort Python lists?"}, headers={"X-Client-Token": "tok_e_shared_w"})
                         self.assertTrue(r_s_still.json()["cached"])
         finally:
-            asyncio.run(_probe_and_clean())
+            asyncio.run(_teardown_scenario_e_state())
 
 
 class TestStage354PerformanceOverhead(unittest.TestCase):

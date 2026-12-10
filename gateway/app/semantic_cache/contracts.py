@@ -8,8 +8,11 @@ from datetime import datetime, timezone
 from enum import Enum
 import hashlib
 import json
+import logging
 import math
 from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 class MetadataStatus:
@@ -1433,15 +1436,22 @@ EMBEDDING_ONLY_PROVIDERS = frozenset({"ollama", "fastembed", "local"})
 
 
 def get_registered_llm_providers() -> frozenset[str]:
-    """Returns lowercased LLM provider names registered with ProviderFactory."""
+    """
+    Returns lowercased LLM provider names registered with ProviderFactory.
+    Fails closed (returns an empty frozenset) if provider registry discovery fails.
+    """
     try:
         from ..providers.factory import ProviderFactory
 
         registered = {name.strip().lower() for name in ProviderFactory._registry.keys()}
         registered.add("mock")
         return frozenset(registered)
-    except Exception:
-        return frozenset({"groq", "mock"})
+    except Exception as exc:
+        logger.warning(
+            "Failed to discover registered LLM providers from ProviderFactory; failing closed: %s",
+            type(exc).__name__,
+        )
+        return frozenset()
 
 
 def validate_llm_provider_identity(

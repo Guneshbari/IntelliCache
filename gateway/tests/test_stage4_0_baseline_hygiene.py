@@ -56,6 +56,11 @@ from app.semantic_cache import (
     SemanticCachePolicy,
     build_migrated_record_metadata,
 )
+from app.semantic_cache.contracts import (
+    get_registered_llm_providers,
+    validate_llm_provider_identity,
+)
+from app.semantic_cache.control import get_semantic_serving_controller
 from app.semantic_cache.shadow import backfill_shadow_candidates_from_cache
 from app.vector_store import PostgresVectorStore, run_vector_migrations
 from app.vector_store.contracts import VectorRecord, VectorSearchResult
@@ -330,6 +335,62 @@ class TestWP402ShadowBackfillProviderValidation(unittest.IsolatedAsyncioTestCase
         )
         self.assertEqual(len(stored), 1)
         self.assertEqual(stored[0].fingerprint, "fp-valid-groq")
+
+    async def test_provider_registry_discovery_failure_fails_closed(self):
+        embedder = DeterministicMockEmbeddingProvider(dimensions=8)
+        policy = SemanticCachePolicy(configured_model=embedder.model_name)
+
+        with patch.dict(sys.modules, {"app.providers.factory": None}):
+            self.assertEqual(get_registered_llm_providers(), frozenset())
+            for prov in ("groq", "mock"):
+                _, err = validate_llm_provider_identity(prov)
+                self.assertEqual(err, "unregistered_llm_provider")
+
+            action, meta, _ = build_migrated_record_metadata(
+                raw_meta={"schema_version": 2},
+                cache_namespace="default",
+                fingerprint="fp-registry-down",
+                query_text="How do I reverse a string cleanly in Python?",
+                model=embedder.model_name,
+                exact_response="Use `s[::-1]`.",
+                exact_provider="groq",
+                exact_model="llama-3.3-70b-versatile",
+            )
+            self.assertEqual(action, "exclude")
+            self.assertEqual(meta["legacy_excluded_reason"], "unregistered_llm_provider")
+
+            mock_conn = AsyncMock()
+            mock_conn.fetchval.return_value = False
+            mock_conn.fetch.return_value = [
+                {
+                    "cache_namespace": "default",
+                    "fingerprint": "fp-reg-fail",
+                    "query_text": "How do I reverse a string cleanly in Python?",
+                    "response": "Use `s[::-1]`.",
+                    "generation_provider": "groq",
+                    "generation_model": "llama-3.3-70b-versatile",
+                    "exact_metadata": {},
+                    "prompt_tokens": 10,
+                    "completion_tokens": 10,
+                    "total_tokens": 20,
+                    "latency_ms": 12.0,
+                    "visibility": CACHE_VISIBILITY_TENANT_SHARED,
+                    "owner_principal_id": None,
+                }
+            ]
+            mock_pool = MagicMock()
+            mock_pool.acquire.return_value.__aenter__.return_value = mock_conn
+
+            shadow_store = InMemoryVectorStore(dimensions=8)
+            imported = await backfill_shadow_candidates_from_cache(
+                db_pool=mock_pool,
+                shadow_vector_store=shadow_store,
+                embedding_provider=embedder,
+                policy=policy,
+                namespace="default",
+                limit=10,
+            )
+            self.assertEqual(imported, 0)
 
 
 class TestWP404DatabasePoolConfigValidation(unittest.TestCase):
@@ -748,6 +809,66 @@ class TestWP402AndWP403PostgresIntegration(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(pool._closed)
         finally:
             reload_settings()
+
+    def test_stage354_scenario_e_teardown_cleans_runtime_control_on_success_and_failure(self):
+        import asyncio
+        from tests.test_stage3_5_4_serving_and_privacy import TestStage354HttpAndScenarios
+
+        db_url = _resolve_test_db_url()
+        assert db_url is not None
+
+        async def _probe_dim_and_dirty_seed() -> int:
+            pool = await asyncpg.create_pool(dsn=db_url, min_size=1, max_size=2)
+            try:
+                await run_migrations(pool)
+                dim = await _detect_existing_vector_dim(pool)
+                if dim == 768:
+                    async with pool.acquire() as conn:
+                        await conn.execute(
+                            """
+                            INSERT INTO semantic_runtime_control (
+                                control_key, runtime_enabled, version, updated_by, last_reason
+                            )
+                            VALUES ('global', FALSE, 99, 'dirty_test', 'simulate_stale_state')
+                            ON CONFLICT (control_key) DO UPDATE
+                              SET runtime_enabled = FALSE, version = 99
+                            """
+                        )
+                return dim
+            finally:
+                await pool.close()
+
+        async def _count_runtime_control_rows() -> tuple[int, int, int]:
+            conn = await asyncpg.connect(dsn=db_url)
+            try:
+                ctrl_cnt = await conn.fetchval("SELECT COUNT(*) FROM semantic_runtime_control")
+                ovr_cnt = await conn.fetchval(
+                    "SELECT COUNT(*) FROM semantic_runtime_namespace_overrides"
+                )
+                cache_cnt = await conn.fetchval(
+                    "SELECT COUNT(*) FROM cache_entries WHERE cache_namespace = 'scen_e_alpha'"
+                )
+                return int(ctrl_cnt or 0), int(ovr_cnt or 0), int(cache_cnt or 0)
+            finally:
+                await conn.close()
+
+        dim = asyncio.run(_probe_dim_and_dirty_seed())
+        if dim != 768:
+            self.skipTest("Stage 3.5.4 Scenario E targets 768-d PostgreSQL schema.")
+
+        case = TestStage354HttpAndScenarios("test_scenario_e_live_postgres_multi_principal_http_and_restart")
+        with patch.dict(os.environ, {"TEST_DATABASE_URL": db_url}, clear=False):
+            # 1. Success path under pre-dirtied semantic_runtime_control -> passes and cleans up DB & controller
+            case.test_scenario_e_live_postgres_multi_principal_http_and_restart()
+            self.assertEqual(asyncio.run(_count_runtime_control_rows()), (0, 0, 0))
+            self.assertFalse(get_semantic_serving_controller().is_serving_enabled())
+
+            # 2. Mid-test failure after app1 startup writes semantic_runtime_control -> teardown still cleans DB & controller
+            with patch.object(TestClient, "post", side_effect=RuntimeError("injected scenario E failure")):
+                with self.assertRaises(RuntimeError):
+                    case.test_scenario_e_live_postgres_multi_principal_http_and_restart()
+            self.assertEqual(asyncio.run(_count_runtime_control_rows()), (0, 0, 0))
+            self.assertFalse(get_semantic_serving_controller().is_serving_enabled())
 
 
 if __name__ == "__main__":
