@@ -6,13 +6,13 @@ Intelligent semantic caching gateway that reduces LLM inference latency, API cos
 
 ## Overview
 
-IntelliCache intercepts LLM inference requests to provide ultra-low latency response reuse through exact-match SHA-256 caching and vector-similarity semantic caching with pgvector. It shields upstream LLM providers (e.g., Groq, Ollama) from redundant calls, coalesces concurrent identical requests with SingleFlight, and provides transparent, namespace-isolated performance telemetry.
+IntelliCache intercepts LLM inference requests to provide ultra-low latency response reuse through exact-match SHA-256 caching and vector-similarity semantic caching with pgvector. It shields upstream LLM providers (Groq and Mock; Ollama is supported strictly as an embedding adapter) from redundant calls, coalesces concurrent identical requests with SingleFlight, and provides transparent, namespace-isolated performance telemetry.
 
 ### Key Capabilities
 
 - **Exact-Match Cache**: Sub-millisecond in-memory and PostgreSQL LRU cache indexed by deterministic SHA-256 prompt fingerprinting.
-- **Semantic Similarity Cache**: Vector similarity caching supported in two modes: local CPU in-memory vector store via FastEmbed (`BAAI/bge-small-en-v1.5`), and persistent PostgreSQL pgvector with HNSW indexing and Ollama/Nomic embeddings.
-- **Concurrency Control**: Process-local SingleFlight coordinator coalescing concurrent requests to eliminate cache stampedes.
+- **Semantic Similarity Cache**: Vector similarity caching (opt-in, `SEMANTIC_CACHE_ENABLED=false` and `SEMANTIC_CACHE_SERVING_ENABLED=false` by default) supported with local CPU FastEmbed (`BAAI/bge-small-en-v1.5`, 384-d) or Ollama (`nomic-embed-text`, 768-d) embeddings, backed by either in-memory storage or persistent PostgreSQL pgvector with HNSW indexing.
+- **Concurrency Control**: Two-tier SingleFlight coordination — process-local SingleFlight by default plus opt-in PostgreSQL-backed Distributed SingleFlight across workers (`DISTRIBUTED_SINGLEFLIGHT_ENABLED=false` by default).
 - **Server-Managed Conversations**: PostgreSQL conversation turns with atomic leasing, recovery fencing, and contiguity guarantees.
 - **Streaming & SSE**: Incremental token delivery via Server-Sent Events (`text/event-stream`) alongside standard JSON response payloads with strict frame validation.
 - **Multi-Tenant Isolation**: Constant-time HMAC client token verification mapping to isolated namespace metrics (`/metrics/me`) and database partitions.
@@ -47,7 +47,7 @@ IntelliCache/
 │   │   ├── cache/              # Exact-match in-memory and PostgreSQL caches
 │   │   ├── conversations/      # Server-managed conversation state & repositories
 │   │   ├── core/               # SingleFlight, hashing, and gateway service logic
-│   │   ├── embeddings/         # Embedding providers (Ollama / Nomic)
+│   │   ├── embeddings/         # Embedding providers (FastEmbed, Ollama / Nomic)
 │   │   ├── metrics/            # Thread-safe namespace metrics collector
 │   │   ├── providers/          # LLM providers (Groq, Mock)
 │   │   ├── semantic_cache/     # Semantic policy, validation, and evaluation
@@ -88,13 +88,25 @@ pip install -r requirements.txt
 cp .env.example .env
 # Edit .env with your PostgreSQL credentials and provider API keys
 
-# Apply migrations
-psql -U postgres -d intellicache -f migrations/001_create_cache_entries.sql
-psql -U postgres -d intellicache -f migrations/002_create_conversations.sql
-psql -U postgres -d intellicache -f migrations/003_conversation_hardening.sql
-psql -U postgres -d intellicache -f migrations/004_conversation_fencing.sql
-psql -U postgres -d intellicache -f migrations/vector/001_create_vector_records.sql
-psql -U postgres -d intellicache -f migrations/vector/002_create_hnsw_index.sql
+# Apply core & vector migrations automatically at gateway startup (recommended when CACHE_BACKEND=postgres):
+# Core SQL scripts in gateway/migrations/001..008 are applied by run_migrations().
+# Vector SQL scripts in gateway/migrations/vector/001..006 are applied only when SEMANTIC_CACHE_ENABLED=true
+# via run_vector_migrations(), which substitutes the {{VECTOR_DIMENSIONS}} template placeholder automatically
+# (raw `psql -f migrations/vector/001_create_vector_records.sql` will fail without substituting {{VECTOR_DIMENSIONS}}).
+python -c "
+import asyncio, asyncpg
+from app.config import Settings
+from app.cache.migration import run_migrations
+from app.vector_store.migration import run_vector_migrations
+async def migrate():
+    s = Settings()
+    pool = await asyncpg.create_pool(dsn=s.database_url)
+    await run_migrations(pool)
+    if s.semantic_cache_enabled:
+        await run_vector_migrations(pool, dimensions=s.vector_dimensions)
+    await pool.close()
+asyncio.run(migrate())
+"
 
 # Start the gateway server
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload

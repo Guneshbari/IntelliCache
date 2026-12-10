@@ -486,6 +486,26 @@ class SemanticCachePolicy:
             )
 
         gen_cand = cand_meta.generation_contract
+        cand_provider_norm = str(gen_cand.provider or "").strip().lower()
+        cand_model_norm = str(gen_cand.model or "").strip().lower()
+        if (
+            not cand_provider_norm
+            or cand_provider_norm in ("unknown", "ollama", "fastembed", "local")
+            or not cand_model_norm
+            or cand_model_norm == "unknown"
+        ):
+            code = CompatibilityReasonCode.INVALID_METADATA_FORMAT
+            return CompatibilityDecision(
+                status=CompatibilityStatus.INCOMPATIBLE,
+                reason_code=code,
+                message=(
+                    f"{code}: Candidate generation metadata lacks a valid LLM provider/model "
+                    f"(provider={gen_cand.provider!r}, model={gen_cand.model!r})."
+                ),
+                dimension="generation_provider",
+                evidence={"provider": gen_cand.provider, "model": gen_cand.model},
+            )
+
         if gen_cand.provider != request.provider:
             code = CompatibilityReasonCode.GENERATION_PROVIDER_MISMATCH
             return CompatibilityDecision(

@@ -79,16 +79,19 @@ gateway/
 │   ├── privacy.py            # Leaf visibility ('private'/'tenant_shared'/'unknown') & scoped key primitives
 │   ├── config.py             # Pydantic Settings, environment loader, and payload size bounds
 │   └── main.py               # FastAPI application factory, lifespan, CORS, and health/admin routes
-├── migrations/               # SQL migration scripts
+├── migrations/               # SQL migration scripts (applied automatically at startup)
 │   ├── 001_create_cache_entries.sql
 │   ├── 002_create_conversations.sql # Persistent conversation, turn, and message schema
 │   ├── 006_add_cache_scope_columns.sql # Stage 3.5.4 cache_entries visibility/owner_principal_id columns
 │   ├── 007_create_semantic_runtime_control.sql # Stage 3.8B shared multi-worker runtime serving control tables
-│   └── vector/               # Vector store migrations (applied only when SEMANTIC_CACHE_ENABLED=true)
-│       ├── 001_create_vector_records.sql
+│   ├── 008_create_distributed_singleflight.sql # Stage 3.9 distributed SingleFlight lease table
+│   └── vector/               # Vector store migrations (applied via run_vector_migrations() only when SEMANTIC_CACHE_ENABLED=true)
+│       ├── 001_create_vector_records.sql # Uses {{VECTOR_DIMENSIONS}} placeholder substituted by run_vector_migrations()
 │       ├── 002_create_hnsw_index.sql
-│       ├── 004_create_semantic_variant_records.sql
-│       └── 005_add_vector_scope_columns.sql # Stage 3.5.4 vector/variant scope isolation columns
+│       ├── 003_create_shadow_vector_records.sql
+│       ├── 004_create_semantic_variant_records.sql # Uses {{VECTOR_DIMENSIONS}} placeholder substituted by run_vector_migrations()
+│       ├── 005_add_vector_scope_columns.sql # Stage 3.5.4 vector/variant scope isolation columns
+│       └── 006_add_vector_context_indexes.sql # Stage 3.7 context prefilter & composite indexes
 ├── tests/
 │   ├── test_core.py          # Core orchestration tests using pure FakeProvider & AST import boundary tests
 │   ├── test_context_builder.py # ContextBuilder budgeting, truncation, and status tests
@@ -177,7 +180,7 @@ To eliminate duplicate "thundering herd" inference calls when multiple identical
 
 - **Leader Election**: The first request registers as the Leader and executes the provider generation.
 - **Followers Join & Record Immediately**: Subsequent requests register as Followers and record their join immediately in `coalesced_requests`.
-- **Cancellation Isolation**: Followers await `asyncio.shield(shared_future)` so a disconnecting follower cannot abort the leader.
+- **Cancellation Isolation**: Followers await dedicated per-follower bridged futures attached via callbacks to the shared leader future so a disconnecting follower cannot abort the leader or emit unawaited `asyncio.shield` exception warnings.
 - **Consistent Total Accounting**: Even if the leader encounters an upstream failure or cancellation, every request is counted exactly once:
   $$\text{total\_requests} = \text{hits} + \text{misses} + \text{coalesced\_requests}$$
 
@@ -225,7 +228,7 @@ In a centralized deployment, multiple client machines communicate with a single 
    - **Loopback Development Mode (`ALLOW_UNAUTHENTICATED_LOOPBACK`)**: Disabled by default (`false`). When explicitly enabled for local development, the gateway inspects both the direct TCP peer address (`request.client.host`) and the actual ASGI server bind address (`request.scope["server"]`), failing closed if either is non-loopback. Any request presenting forwarded headers (`X-Forwarded-For`, `Forwarded`) is rejected with `401 Unauthorized`. This mode must **never** be enabled behind a publicly accessible reverse proxy.
 6. **Health Diagnostics (`GET /health`)**:
    - Performs a lightweight `SELECT 1` check when the PostgreSQL backend is enabled to verify live database connectivity.
-   - If PostgreSQL is unreachable, the endpoint returns HTTP 503 Service Unavailable with `database: "unhealthy"`.
+   - If PostgreSQL is unreachable, the endpoint still returns HTTP `200` with `"status": "degraded"` and `"database": {"connected": false, "status": "unreachable: ..."}`.
    - Database credentials, passwords, and sensitive connection strings are never exposed in health output or error responses.
 
 ---
@@ -354,7 +357,7 @@ VECTOR_DIMENSIONS=768
 ### Exact-Only Preservation
 
 - `SEMANTIC_CACHE_ENABLED=false` by default. When disabled, the gateway operates as an exact-only cache and does not require `pgvector` to be installed on PostgreSQL.
-- Vector migrations (`migrations/vector/001_create_vector_records.sql`, `migrations/vector/002_create_hnsw_index.sql`) are isolated from exact-cache migrations and are executed only when `SEMANTIC_CACHE_ENABLED=true`.
+- Vector migrations (`migrations/vector/001` through `006`) are isolated from exact-cache migrations and are executed only when `SEMANTIC_CACHE_ENABLED=true`. Files using vector columns (`001`, `003`, `004`) contain the template placeholder `{{VECTOR_DIMENSIONS}}`, which `run_vector_migrations()` substitutes safely at startup (never pass those raw SQL files directly to `psql -f` without substituting `{{VECTOR_DIMENSIONS}}`).
 - If `SEMANTIC_CACHE_ENABLED=true` but `pgvector` is not installed on the database server, the server fails during startup with a descriptive error.
 
 ### HNSW Approximate Nearest-Neighbour (ANN) Indexing
@@ -471,7 +474,7 @@ Available at `GET /cache/semantic/stats` and within `GET /cache/stats`:
 
 ## Cancellation-Safe SingleFlight Coordination (Step 11.2)
 
-IntelliCache implements a cancellation-safe, process-local request coalescing coordinator in [`gateway/app/core/singleflight.py`](file:///home/gnx/Projects/IntelliCache/gateway/app/core/singleflight.py). SingleFlight ensures that simultaneous identical cache misses within the same tenant namespace execute exactly one upstream provider generation, sharing the resulting response among all waiting followers.
+IntelliCache implements a cancellation-safe local request coalescing coordinator in [`gateway/app/core/singleflight.py`](file:///home/gnx/Projects/IntelliCache/gateway/app/core/singleflight.py), plus opt-in PostgreSQL-backed Distributed SingleFlight across workers (`DISTRIBUTED_SINGLEFLIGHT_ENABLED=false` by default, [`gateway/app/core/distributed_singleflight.py`](file:///home/gnx/Projects/IntelliCache/gateway/app/core/distributed_singleflight.py)). Local SingleFlight ensures that simultaneous identical cache misses within a worker share one upstream generation, while Distributed SingleFlight coordinates across independent workers using PostgreSQL leases, fencing tokens, atomic exact-cache persistence, and bounded fail-open fallback.
 
 ### Concurrency & Cancellation Model
 
@@ -479,22 +482,23 @@ IntelliCache implements a cancellation-safe, process-local request coalescing co
    - SingleFlight keys use the composite tuple `(namespace, visibility, owner_principal_id, fingerprint)`.
    - Identical queries from distinct tenant namespaces or distinct private principals within the same tenant execute independently without coalescing or cross-principal contamination.
 2. **Deterministic Leader Lifecycle**:
-   - The first request to arrive for a `(namespace, visibility, owner_principal_id, fingerprint)` key registers as the leader; concurrent identical requests register as followers and await the leader's shielded future (`asyncio.shield(shared_future)`).
+   - The first request to arrive for a `(namespace, visibility, owner_principal_id, fingerprint)` key registers as the Leader and executes the provider generation.
+   - Subsequent requests register as Followers, record their join immediately in `coalesced_requests`, and await dedicated per-follower bridged futures attached via done-callbacks to the leader's shared future (avoiding `asyncio.shield` orphan exception warnings).
    - Every registered leader is guaranteed to complete its shared future on all exit paths: success, failure, or cancellation. No abandoned futures remain in `_in_flight`.
 3. **Controlled Follower Resolution on Leader Cancellation**:
    - If a leader task is cancelled (e.g. client disconnect during embedding generation, vector search, or provider inference), the coordinator completes the shared future with `SingleFlightLeaderCancelledError` rather than silently cancelling unrelated follower tasks.
    - Followers catch `SingleFlightLeaderCancelledError`, record a coalesced failure (`coalesced_failures`), and the gateway returns a controlled `503 Service Unavailable` response advising client retry.
    - Followers are never counted as cancelled requests because their client connections remained intact.
 4. **Follower Cancellation Isolation**:
-   - Followers await the leader's shared future wrapped in `asyncio.shield`. If a follower client disconnects or is cancelled, only that follower coroutine exits. The leader continues executing unhindered and persists its completed result to cache.
+   - Followers await independent per-follower bridged futures (`follower_fut`) driven by the leader's done callback. If a follower client disconnects or is cancelled, only that follower coroutine exits. The leader continues executing unhindered and persists its completed result to cache.
    - The cancelled follower increments `request_cancellations` without affecting provider metrics or corrupting the in-flight coordinator.
 5. **Immediate Follower Unblocking**:
-   - When the upstream provider returns a generated answer, the leader immediately resolves the SingleFlight future for waiting followers before initiating exact-cache database writes (`cache.set`) or post-generation vector indexing (`semantic_cache.index`).
-   - Followers receive their response instantly without waiting for disk or database I/O. Subsequent leader cancellation during cache writes does not impact already-completed followers.
+   - When the upstream provider returns a generated answer, the leader resolves waiting followers without keeping distributed locks held; when `DISTRIBUTED_SINGLEFLIGHT_ENABLED=true`, exact-cache persistence and lease completion execute atomically in a single PostgreSQL transaction using `clock_timestamp()` lease validity checks.
+   - Followers receive their response cleanly without waiting on post-completion bookkeeping. Subsequent leader cancellation during non-atomic indexing does not impact already-completed followers.
 6. **Cancellation Metric Separation**:
    - Client request cancellations are tracked in a dedicated `request_cancellations` metric counter and are strictly excluded from upstream provider failures (`provider_calls_failed`).
-7. **Process-Local Boundary**:
-   - SingleFlight operates strictly within the current Python asyncio event loop and process. Multi-worker deployments (e.g. multiple Uvicorn worker processes) do not coalesce requests across worker boundaries.
+7. **Worker Coordination Boundary**:
+   - When `DISTRIBUTED_SINGLEFLIGHT_ENABLED=false` (the default), SingleFlight operates strictly within the current Python asyncio event loop and worker process. Enabling `DISTRIBUTED_SINGLEFLIGHT_ENABLED=true` with `CACHE_BACKEND=postgres` extends non-streaming coordination across multiple workers via PostgreSQL lease claims, fencing tokens, and bounded follower waiting.
 
 ---
 
@@ -553,7 +557,7 @@ IntelliCache incorporates an in-memory, thread-safe, and namespace-isolated metr
 
 #### 3. Upstream Provider & Savings (`ProviderAndSavingsMetrics`)
 
-- `provider_calls_attempted`: Inferences dispatched to the upstream provider (Groq).
+- `provider_calls_attempted`: Inferences dispatched to the upstream LLM provider (e.g. Groq or Mock).
 - `provider_calls_succeeded`: Completed upstream provider generations.
 - `provider_calls_failed`: Upstream failures (rate limits, auth errors, network disconnects).
 - `provider_prompt_tokens_used`, `provider_completion_tokens_used`, `provider_total_tokens_used`: Actual tokens billed by the upstream provider.
@@ -575,7 +579,7 @@ Each latency metric provides a `LatencySummary` containing `sample_count`, `min`
 - `total_request_latency_ms`: End-to-end gateway response latency.
 - `exact_lookup_latency_ms`: In-memory or PostgreSQL exact cache lookup time.
 - `semantic_lookup_latency_ms`: Total semantic lookup time (embedding + vector search + policy check).
-- `embedding_latency_ms`: Ollama embedding request latency.
+- `embedding_latency_ms`: Embedding request latency (FastEmbed or Ollama).
 - `vector_search_latency_ms`: PostgreSQL + pgvector query execution time.
 - `candidate_policy_latency_ms`: Policy verification time for retrieved candidates.
 - `provider_generation_latency_ms`: Upstream provider API latency.
@@ -661,7 +665,7 @@ IntelliCache provides server-managed persistent conversations stored centrally i
      - `incomplete`: Truncation occurred in non-turn-pair fashion or single turn exceeded budget. Cache is bypassed.
    - If the current query and system prompt alone exceed the character budget, the gateway rejects the request immediately with `HTTP 413 Content Too Large`.
 4. **Idempotency Replay**:
-   - Repeating a request with the same `Idempotency-Key` on a completed turn returns the existing stored assistant response with `cached = true`, `cache_type = "exact"`, and `fingerprint = "idempotent_replay"` without calling the upstream provider.
+   - Repeating a request with the same `Idempotency-Key` on a completed turn returns the existing stored assistant response with `cached = false`, `cache_type = "none"`, `idempotent_replay = true`, and `fingerprint = "idempotent_replay"` without calling the upstream provider.
 5. **REST API Endpoints**:
    - `POST /conversations`: Create conversation (`title`, optional `id`).
    - `GET /conversations`: List caller's conversations with pagination (`limit`, `offset`, `total`).
@@ -822,7 +826,7 @@ Access the client at `http://localhost:5174`. See [`frontend/README.md`](file://
 
 The following capabilities represent the current implementation state:
 
-- **Current Scope**: Exact-match SHA-256 caching, centralized PostgreSQL storage, in-memory LRU/TTL storage, cancellation-safe SingleFlight coalescing for non-streaming requests, Groq LLM provider adapter, Ollama embedding provider, PostgreSQL + pgvector vector storage (`PostgresVectorStore`), semantic response caching service with deterministic eligibility policy, namespace-isolated runtime metrics collection, server-managed persistent conversation storage and bounded context building, and standalone web client (`frontend/`).
+- **Current Scope**: Exact-match SHA-256 caching, centralized PostgreSQL storage, in-memory LRU/TTL storage, cancellation-safe process-local SingleFlight plus opt-in PostgreSQL Distributed SingleFlight for non-streaming requests, Groq & Mock LLM provider adapters, FastEmbed & Ollama embedding adapters, PostgreSQL + pgvector vector storage (`PostgresVectorStore`), semantic response caching with deterministic compatibility validation, response artifact verification, and `ResponseQualityAssessor` checks, namespace-isolated runtime metrics collection, server-managed persistent conversation storage and bounded context building, and standalone demonstration web client (`frontend/`).
 - **SingleFlight Boundary (Stage 3.9 Distributed Option)**: By default (`DISTRIBUTED_SINGLEFLIGHT_ENABLED=false`), request coalescing is process-local (`SingleFlightCoordinator`). When explicitly enabled with `CACHE_BACKEND=postgres`, `PostgresDistributedSingleFlight` (`008_create_distributed_singleflight.sql` / `distributed_singleflight_leases`) coordinates equivalent eligible non-streaming requests across independent gateway workers via atomic PostgreSQL upserts, unguessable owner tokens, monotonically increasing fencing tokens, background lease renewals, and bounded jittered point-poll waiting.
   - **Coordination Key & Privacy**: Keys are opaque 64-char SHA-256 digests (`compute_distributed_coordination_key`) over canonical compatibility metadata, `namespace`, `visibility`, hashed owner principal, `allow_shared_reads`, `stream`, `context_class`, `context_fingerprint`, and hashed `conversation_id`. Raw prompts, system prompts, and plaintext principal IDs are never persisted in coordination rows. Bypass/sensitive requests skip distributed coordination.
   - **Cross-Worker Handoff & Atomic Exact Persistence (Stage 3.9.1 / 3.9.1.1)**: `outcome_type='exact'` atomically validates active lease fencing (`SELECT ... FOR UPDATE` on `owner_token`, `fencing_token`, `status='pending'`, and `lease_expires_at > clock_timestamp()`), persists to `cache_entries`, and marks the lease `'completed'` (re-checking `lease_expires_at > clock_timestamp()`, rolling back on mid-transaction expiry) inside a single PostgreSQL transaction (`persist_exact_and_complete`) so a stale or expired leader can never overwrite a newer leader's cache entry; remote followers re-read exact cache and enforce `matches_cache_scope`. `outcome_type='semantic'` stores no response text; remote followers independently run semantic retrieval, compatibility validation, and Stage 3.8B.1 Checkpoint 2 serving checks.
