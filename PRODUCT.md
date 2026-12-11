@@ -14,7 +14,7 @@ Secondary: Enterprise Platform Administrators monitoring multi-tenant namespace 
 
 ## Product Purpose
 
-IntelliCache intercepts LLM inference requests to provide ultra-low latency response reuse through exact-match SHA-256 caching and vector-similarity semantic caching (supporting both in-memory FastEmbed and PostgreSQL pgvector). It shields upstream LLM providers (e.g. Groq, Ollama) from redundant calls, coalesces concurrent identical requests with SingleFlight, and provides transparent, namespace-isolated performance telemetry.
+IntelliCache intercepts LLM inference requests to provide ultra-low latency response reuse through exact-match SHA-256 caching and vector-similarity semantic caching (supporting FastEmbed and Ollama embeddings with either in-memory or PostgreSQL pgvector storage). It shields upstream LLM providers (Groq and Mock; Ollama is supported only for embeddings) from redundant calls, coalesces concurrent identical requests with SingleFlight, and provides transparent, namespace-isolated performance telemetry.
 
 Success means:
 
@@ -29,7 +29,7 @@ Unlike basic key-value caches or opaque proxy solutions, IntelliCache combines:
 
 1. Deterministic 3-tier prompt fingerprinting that accounts for all answer-affecting parameters.
 2. Technical eligibility filtering for semantic cache candidates using in-memory or pgvector cosine similarity, preventing hallucinated reuse on non-deterministic queries.
-3. Cancellation-safe process-local SingleFlight execution that merges identical in-flight upstream requests into a single provider call without memory leaks or race conditions.
+3. Cancellation-safe SingleFlight execution (process-local by default plus opt-in PostgreSQL Distributed SingleFlight across workers) that merges identical in-flight upstream requests into a single provider call without memory leaks or race conditions.
 4. Hardened server-managed conversation lifecycle with atomic leasing, recovery fencing, and contiguity guarantees in PostgreSQL.
 
 ## Operating Context
@@ -40,8 +40,8 @@ Unlike basic key-value caches or opaque proxy solutions, IntelliCache combines:
 ## Capabilities and Constraints
 
 - **Exact-Match Cache**: In-memory and PostgreSQL LRU cache indexed by deterministic SHA-256 fingerprint.
-- **Semantic Similarity Cache**: Vector similarity caching supported in both in-memory mode (FastEmbed with BAAI/bge-small-en-v1.5) and persistent PostgreSQL mode (pgvector with Ollama/Nomic embeddings).
-- **Concurrency Control**: Process-local SingleFlight coordinator coalescing concurrent requests.
+- **Semantic Similarity Cache**: Vector similarity caching (opt-in, disabled by default) supported in both in-memory mode and persistent PostgreSQL pgvector mode using FastEmbed (`BAAI/bge-small-en-v1.5`, 384-d) or Ollama (`nomic-embed-text`, 768-d) embeddings, backed by deterministic compatibility validation and response quality assurance.
+- **Concurrency Control**: Process-local SingleFlight coordinator plus opt-in PostgreSQL-backed Distributed SingleFlight across gateway workers (`DISTRIBUTED_SINGLEFLIGHT_ENABLED=false` by default).
 - **Streaming & SSE**: Incremental token delivery via Server-Sent Events (`text/event-stream`) alongside standard JSON response payloads.
 - **Persistent Conversation Management**: Server-managed conversation turns, status fencing (`pending`, `completed`, `failed`), atomic lease renewals, and heartbeat-guarded completion.
 - **Client Security Hygiene**: Client API tokens and conversation state reside strictly in JavaScript memory closures—never written to `localStorage`, `sessionStorage`, `IndexedDB`, or cookies.
@@ -60,7 +60,7 @@ Unlike basic key-value caches or opaque proxy solutions, IntelliCache combines:
 
 ## Evidence on Hand
 
-- **Working Gateway Implementation**: `gateway/` contains full FastAPI implementation, comprehensive unit/integration test suite, and SQL migrations (`migrations/001_create_cache_entries.sql` through `004_conversation_fencing.sql`).
+- **Working Gateway Implementation**: `gateway/` contains full FastAPI implementation, comprehensive unit/integration test suite, and SQL migrations (`migrations/001_create_cache_entries.sql` through `008_create_distributed_singleflight.sql` and `migrations/vector/001` through `006`).
 - **Frontend Web Application**: `frontend/` contains the full vanilla TypeScript frontend with robust Vitest test suites and zero mechanical defects.
 - **Evaluation Dataset**: `gateway/evaluation/dataset.json` contains benchmark queries with verified semantic similarity recall tests.
 

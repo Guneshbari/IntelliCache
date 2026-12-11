@@ -21,10 +21,19 @@ from .contracts import (
     MetadataStatus,
     SemanticCompatibilityMetadata,
     compute_variant_key,
+    validate_llm_provider_identity,
 )
 from .evidence import EvidenceAuthority, get_default_evidence_authority
 from .quality import QualityStatus, ResponseQualityAssessor
 from .verification import ResponseArtifactVerifier
+
+
+def _row_field(row: Any, key: str, default: Any = None) -> Any:
+    """Reads a column safely from an asyncpg.Record or dict row."""
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
 
 
 def _validate_table_name(table_name: str) -> str:
@@ -107,6 +116,8 @@ def build_migrated_record_metadata(
     query_text: str,
     model: str,
     exact_response: Optional[str],
+    exact_provider: Optional[str] = None,
+    exact_model: Optional[str] = None,
     extractor: Optional[CompatibilityExtractor] = None,
     verifier: Optional[ResponseArtifactVerifier] = None,
     authority: Optional[EvidenceAuthority] = None,
@@ -116,7 +127,7 @@ def build_migrated_record_metadata(
     Returns (action, new_metadata_dict, reason):
       - action == 'upgrade_v3': valid joined response passed ResponseArtifactVerifier; new v3 metadata minted.
       - action == 'exclude': no joined response or failed/uncertain verification; reversibly flagged legacy_excluded=True.
-    Never fabricates verification claims without a real response passing ResponseArtifactVerifier.
+    Never fabricates verification claims, LLM provider names, or model names without persisted evidence.
     """
     ext = extractor or CompatibilityExtractor()
     ver = verifier or ResponseArtifactVerifier()
@@ -134,8 +145,13 @@ def build_migrated_record_metadata(
         return "exclude", updated, "No active exact-cache response available for verification."
 
     gen = base_meta.get("generation_contract") if isinstance(base_meta.get("generation_contract"), dict) else {}
-    provider = str(gen.get("provider") or base_meta.get("llm_provider") or "groq").strip()
-    gen_model = str(gen.get("model") or base_meta.get("llm_model") or "llama-3.3-70b-versatile").strip()
+    raw_provider = str(
+        gen.get("provider") or base_meta.get("llm_provider") or exact_provider or ""
+    ).strip()
+    provider, provider_err = validate_llm_provider_identity(raw_provider)
+    gen_model = str(
+        gen.get("model") or base_meta.get("llm_model") or exact_model or ""
+    ).strip() or "unknown"
     try:
         temperature = float(gen.get("temperature") if gen.get("temperature") is not None else base_meta.get("temperature", 0.7))
     except (TypeError, ValueError):
@@ -145,7 +161,17 @@ def build_migrated_record_metadata(
         max_tokens = None
 
     emb = base_meta.get("embedding_contract") if isinstance(base_meta.get("embedding_contract"), dict) else {}
-    emb_model = str(emb.get("model") or model or "nomic-embed-text").strip()
+    emb_model = str(emb.get("model") or model or "").strip() or "unknown"
+
+    if provider_err is not None or gen_model.lower() == "unknown" or emb_model.lower() == "unknown":
+        excl_reason = provider_err or "missing_or_unknown_model_metadata"
+        updated = dict(base_meta)
+        updated["legacy_excluded"] = True
+        updated["legacy_excluded_reason"] = excl_reason
+        updated["legacy_excluded_at"] = datetime.now(timezone.utc).isoformat()
+        if "schema_version" in base_meta:
+            updated["legacy_previous_schema_version"] = base_meta.get("schema_version")
+        return "exclude", updated, f"Insufficient or invalid legacy provider/model metadata ({excl_reason})."
 
     extracted = ext.extract_from_text(
         text=query_text or "",
@@ -267,7 +293,9 @@ class PostgresLegacyLifecycleManager:
                 v.query_text,
                 v.model,
                 v.metadata,
-                c.response AS exact_response
+                c.response AS exact_response,
+                c.provider AS exact_provider,
+                c.model AS exact_model
             FROM {self.table_name} v
             LEFT JOIN cache_entries c
                 ON v.cache_namespace = c.cache_namespace
@@ -325,7 +353,9 @@ class PostgresLegacyLifecycleManager:
                 v.query_text,
                 v.model,
                 v.metadata,
-                c.response AS exact_response
+                c.response AS exact_response,
+                c.provider AS exact_provider,
+                c.model AS exact_model
             FROM {self.table_name} v
             LEFT JOIN cache_entries c
                 ON v.cache_namespace = c.cache_namespace
@@ -364,6 +394,8 @@ class PostgresLegacyLifecycleManager:
                         query_text=row["query_text"],
                         model=row["model"],
                         exact_response=row["exact_response"],
+                        exact_provider=_row_field(row, "exact_provider"),
+                        exact_model=_row_field(row, "exact_model"),
                         extractor=self.extractor,
                         verifier=self.verifier,
                         authority=self.authority,
@@ -519,7 +551,8 @@ class PostgresQualityLifecycleManager:
                     continue
                 rows = await conn.fetch(
                     f"""
-                    SELECT v.id, v.query_text, v.metadata, c.response AS exact_response
+                    SELECT v.id, v.query_text, v.model AS vec_model, v.metadata,
+                           c.response AS exact_response, c.provider AS exact_provider, c.model AS exact_model
                     FROM {table_name} v
                     LEFT JOIN cache_entries c
                       ON v.cache_namespace = c.cache_namespace AND v.fingerprint = c.fingerprint
@@ -556,12 +589,52 @@ class PostgresQualityLifecycleManager:
                         report.semantic_already_compliant += 1
                         continue
                     known_q = row["query_text"] or ""
+                    gen_contract = (
+                        meta.get("generation_contract")
+                        if isinstance(meta.get("generation_contract"), dict)
+                        else {}
+                    )
+                    emb_contract = (
+                        meta.get("embedding_contract")
+                        if isinstance(meta.get("embedding_contract"), dict)
+                        else {}
+                    )
+                    raw_provider = str(
+                        gen_contract.get("provider")
+                        or meta.get("llm_provider")
+                        or _row_field(row, "exact_provider")
+                        or ""
+                    ).strip()
+                    sem_provider, provider_err = validate_llm_provider_identity(raw_provider)
+                    sem_gen_model = str(
+                        gen_contract.get("model")
+                        or meta.get("llm_model")
+                        or _row_field(row, "exact_model")
+                        or ""
+                    ).strip() or "unknown"
+                    sem_emb_model = str(
+                        emb_contract.get("model") or _row_field(row, "vec_model") or ""
+                    ).strip() or "unknown"
+                    if provider_err is not None or sem_gen_model.lower() == "unknown" or sem_emb_model.lower() == "unknown":
+                        report.semantic_excluded_or_deleted += 1
+                        meta["legacy_excluded"] = True
+                        meta["legacy_excluded_reason"] = provider_err or "missing_or_unknown_model_metadata"
+                        sem_updates.append((row["id"], json.dumps(meta)))
+                        continue
+                    try:
+                        sem_temp = float(
+                            gen_contract.get("temperature")
+                            if gen_contract.get("temperature") is not None
+                            else meta.get("temperature", 0.0)
+                        )
+                    except (TypeError, ValueError):
+                        sem_temp = 0.0
                     req_meta = self.extractor.extract_from_text(
                         text=known_q or "Technical response",
-                        provider="groq",
-                        model="llama-3.3-70b-versatile",
-                        temperature=0.0,
-                        configured_model="nomic-embed-text",
+                        provider=sem_provider,
+                        model=sem_gen_model,
+                        temperature=sem_temp,
+                        configured_model=sem_emb_model,
                     )
                     ver_res = self.verifier.verify(
                         response_text=resp_txt,
@@ -604,7 +677,8 @@ class PostgresQualityLifecycleManager:
             # 2. Inspect/revalidate exact cache_entries (matching query_text via vector tables if available, else response check)
             exact_rows = await conn.fetch(
                 f"""
-                SELECT c.id, c.cache_namespace, c.fingerprint, c.response, c.metadata,
+                SELECT c.id, c.cache_namespace, c.fingerprint, c.response,
+                       c.provider AS exact_provider, c.model AS exact_model, c.metadata,
                        COALESCE(
                            (SELECT v.query_text FROM semantic_variant_records v
                             WHERE v.cache_namespace = c.cache_namespace AND v.fingerprint = c.fingerprint LIMIT 1),
@@ -647,15 +721,40 @@ class PostgresQualityLifecycleManager:
                     report.exact_already_compliant += 1
                     continue
                 known_q = row["known_query"] or ""
+                exact_gen_contract = (
+                    meta.get("generation_contract")
+                    if isinstance(meta.get("generation_contract"), dict)
+                    else {}
+                )
+                exact_emb_contract = (
+                    meta.get("embedding_contract")
+                    if isinstance(meta.get("embedding_contract"), dict)
+                    else {}
+                )
+                exact_provider_val = str(
+                    exact_gen_contract.get("provider")
+                    or meta.get("llm_provider")
+                    or _row_field(row, "exact_provider")
+                    or ""
+                ).strip() or "unknown"
+                exact_model_val = str(
+                    exact_gen_contract.get("model")
+                    or meta.get("llm_model")
+                    or _row_field(row, "exact_model")
+                    or ""
+                ).strip() or "unknown"
+                exact_emb_model_val = str(
+                    exact_emb_contract.get("model") or ""
+                ).strip() or "unknown"
                 ver_ok = True
                 ver_res = None
                 if ver_ok:
                     req_meta = self.extractor.extract_from_text(
                         text=known_q or "Technical response",
-                        provider="groq",
-                        model="llama-3.3-70b-versatile",
+                        provider=exact_provider_val,
+                        model=exact_model_val,
                         temperature=0.0,
-                        configured_model="nomic-embed-text",
+                        configured_model=exact_emb_model_val,
                     )
                     ver_res = self.verifier.verify(
                         response_text=resp_txt,

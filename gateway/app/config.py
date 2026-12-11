@@ -643,6 +643,27 @@ class Settings(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def validate_db_pool_config(self) -> "Settings":
+        if self.db_pool_min_size < 1:
+            raise ValueError(
+                f"DB_POOL_MIN_SIZE must be >= 1, got {self.db_pool_min_size}."
+            )
+        if self.db_pool_max_size < 1:
+            raise ValueError(
+                f"DB_POOL_MAX_SIZE must be >= 1, got {self.db_pool_max_size}."
+            )
+        if self.db_pool_min_size > self.db_pool_max_size:
+            raise ValueError(
+                f"DB_POOL_MIN_SIZE ({self.db_pool_min_size}) cannot exceed "
+                f"DB_POOL_MAX_SIZE ({self.db_pool_max_size})."
+            )
+        if self.db_pool_max_size > 200:
+            raise ValueError(
+                f"DB_POOL_MAX_SIZE ({self.db_pool_max_size}) exceeds maximum allowed pool bound of 200."
+            )
+        return self
+
+    @model_validator(mode="after")
     def validate_shadow_evaluation_config(self) -> "Settings":
         if not (0.0 <= self.shadow_sampling_rate <= 1.0):
             raise ValueError(

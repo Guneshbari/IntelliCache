@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 import asyncio
 import hashlib
+import json
 import logging
 import random
 import time
@@ -25,6 +26,8 @@ from ..embeddings.contracts import EmbeddingTask
 from ..metrics.collector import RuntimeMetricsCollector, get_metrics_collector
 from ..vector_store.contracts import VectorRecord, VectorSearchResult
 from ..vector_store.interfaces import BaseVectorStore
+from .context import contains_sensitive_material
+from .contracts import validate_llm_provider_identity
 from .service import SemanticCacheService, SemanticHit
 
 logger = logging.getLogger("intellicache.gateway.semantic_cache.shadow")
@@ -790,43 +793,156 @@ async def backfill_shadow_candidates_from_cache(
 ) -> int:
     """
     Controlled offline backfill from eligible historical exact cache entries into shadow vector records.
-    Executes a read-only SELECT against cache_entries without mutating production cache or vector records.
+    Executes read-only parameterized SELECTs without mutating production cache or vector records.
+    Reconstructs source query text strictly from tenant-shared vector/variant tables because
+    cache_entries intentionally does not store raw query_text.
     """
-    if db_pool is None or shadow_vector_store is None:
+    if db_pool is None or shadow_vector_store is None or limit <= 0:
         return 0
 
-    query = """
-        SELECT cache_namespace, fingerprint, query_text, response, prompt_tokens, completion_tokens, total_tokens, latency_ms,
-               visibility, owner_principal_id
-        FROM cache_entries
-        WHERE cache_namespace = $1
-          AND visibility = 'tenant_shared'
-          AND owner_principal_id IS NULL
-          AND (expires_at IS NULL OR expires_at > NOW())
-        ORDER BY created_at DESC
-        LIMIT $2;
-    """
     async with db_pool.acquire() as conn:
+        has_svr = (await conn.fetchval("SELECT to_regclass('semantic_variant_records') IS NOT NULL")) is True
+        has_vr = (await conn.fetchval("SELECT to_regclass('vector_records') IS NOT NULL")) is True
+
+        query_sources: List[str] = []
+        if has_svr:
+            query_sources.append(
+                """(
+                    SELECT svr.query_text
+                    FROM semantic_variant_records svr
+                    WHERE svr.cache_namespace = c.cache_namespace
+                      AND svr.fingerprint = c.fingerprint
+                      AND svr.visibility = 'tenant_shared'
+                      AND svr.owner_principal_id IS NULL
+                      AND NULLIF(BTRIM(svr.query_text), '') IS NOT NULL
+                    ORDER BY svr.updated_at DESC, svr.id DESC
+                    LIMIT 1
+                )"""
+            )
+        if has_vr:
+            query_sources.append(
+                """(
+                    SELECT vr.query_text
+                    FROM vector_records vr
+                    WHERE vr.cache_namespace = c.cache_namespace
+                      AND vr.fingerprint = c.fingerprint
+                      AND vr.visibility = 'tenant_shared'
+                      AND vr.owner_principal_id IS NULL
+                      AND NULLIF(BTRIM(vr.query_text), '') IS NOT NULL
+                    ORDER BY vr.updated_at DESC, vr.id DESC
+                    LIMIT 1
+                )"""
+            )
+
+        if len(query_sources) > 1:
+            query_text_expr = f"COALESCE({', '.join(query_sources)})"
+        elif len(query_sources) == 1:
+            query_text_expr = query_sources[0]
+        else:
+            query_text_expr = "NULL::text"
+
+        query = f"""
+            SELECT c.cache_namespace,
+                   c.fingerprint,
+                   {query_text_expr} AS query_text,
+                   c.response,
+                   c.model AS generation_model,
+                   c.provider AS generation_provider,
+                   c.metadata AS exact_metadata,
+                   c.prompt_tokens,
+                   c.completion_tokens,
+                   c.total_tokens,
+                   c.latency_ms,
+                   c.visibility,
+                   c.owner_principal_id
+            FROM cache_entries c
+            WHERE c.cache_namespace = $1
+              AND c.visibility = 'tenant_shared'
+              AND c.owner_principal_id IS NULL
+              AND (c.expires_at IS NULL OR c.expires_at > NOW())
+            ORDER BY c.created_at DESC
+            LIMIT $2;
+        """
         rows = await conn.fetch(query, namespace, limit)
 
     count = 0
     for row in rows:
         row_map = dict(row) if hasattr(row, "keys") else {}
         row_vis = row_map.get("visibility")
-        if row_vis is not None and (row_vis != CACHE_VISIBILITY_TENANT_SHARED or row_map.get("owner_principal_id") is not None):
+        if row_vis is not None and (
+            row_vis != CACHE_VISIBILITY_TENANT_SHARED or row_map.get("owner_principal_id") is not None
+        ):
             continue
-        q_text = row["query_text"]
-        resp_text = row["response"]
-        if not q_text or not resp_text:
+        q_text_raw = row_map.get("query_text")
+        resp_text_raw = row_map.get("response")
+        q_text = q_text_raw.strip() if isinstance(q_text_raw, str) else ""
+        resp_text = str(resp_text_raw) if resp_text_raw is not None else ""
+        if not q_text or not resp_text.strip():
+            continue
+        if contains_sensitive_material(q_text) or contains_sensitive_material(resp_text):
             continue
 
+        raw_exact_meta = row_map.get("exact_metadata")
+        if isinstance(raw_exact_meta, str):
+            try:
+                exact_meta = json.loads(raw_exact_meta)
+            except Exception:
+                exact_meta = {}
+        elif isinstance(raw_exact_meta, dict):
+            exact_meta = raw_exact_meta
+        else:
+            exact_meta = {}
+
+        if exact_meta.get("legacy_excluded"):
+            continue
+        qa_meta = exact_meta.get("quality_assurance") if isinstance(exact_meta.get("quality_assurance"), dict) else {}
+        if qa_meta.get("status") == "REJECT":
+            continue
+
+        gen_contract = (
+            exact_meta.get("generation_contract")
+            if isinstance(exact_meta.get("generation_contract"), dict)
+            else {}
+        )
+        has_provider_col = "generation_provider" in row_map or "provider" in row_map
+        has_model_col = "generation_model" in row_map or "model" in row_map
+        raw_provider = str(
+            gen_contract.get("provider")
+            or row_map.get("generation_provider")
+            or row_map.get("provider")
+            or ""
+        ).strip()
+        raw_model = str(
+            gen_contract.get("model")
+            or row_map.get("generation_model")
+            or row_map.get("model")
+            or ""
+        ).strip()
+
+        if has_provider_col or raw_provider:
+            norm_provider, provider_err = validate_llm_provider_identity(raw_provider)
+            if provider_err is not None:
+                continue
+            provider_val = norm_provider
+        else:
+            provider_val = "groq"
+
+        if has_model_col and (not raw_model or raw_model.lower() == "unknown"):
+            continue
+        model_val = raw_model or getattr(policy, "configured_model", "default")
+        try:
+            temp_val = float(gen_contract.get("temperature", 0.0))
+        except (TypeError, ValueError):
+            temp_val = 0.0
+        max_tokens_val = gen_contract.get("max_tokens") if isinstance(gen_contract.get("max_tokens"), int) else None
+
         gen_req = GenerationRequest(
-            model=getattr(policy, "configured_model", "default"),
+            model=model_val,
             messages=[ChatMessage(role="user", content=q_text)],
-            temperature=0.0,
-            max_tokens=None,
-            provider="groq",
-            namespace=row["cache_namespace"],
+            temperature=temp_val,
+            max_tokens=max_tokens_val,
+            provider=provider_val,
+            namespace=row_map.get("cache_namespace", namespace),
             visibility=CACHE_VISIBILITY_TENANT_SHARED,
         )
         elig = policy.check_eligibility(gen_req)
@@ -840,8 +956,8 @@ async def backfill_shadow_candidates_from_cache(
             meta_dict["cached_response"] = resp_text
 
             rec = VectorRecord(
-                cache_namespace=row["cache_namespace"],
-                fingerprint=row["fingerprint"],
+                cache_namespace=row_map["cache_namespace"],
+                fingerprint=row_map["fingerprint"],
                 query_text=q_text,
                 model=policy.configured_model,
                 vector=embed_res.vector,
@@ -851,7 +967,7 @@ async def backfill_shadow_candidates_from_cache(
             await shadow_vector_store.upsert(rec)
             count += 1
         except Exception as exc:
-            logger.warning("Failed to backfill shadow record %s: %s", row["fingerprint"], exc)
+            logger.warning("Failed to backfill shadow record %s: %s", row_map.get("fingerprint"), exc)
 
     logger.info(
         "Backfilled %d shadow candidates from cache_entries for namespace '%s'",

@@ -16,7 +16,7 @@ class SingleFlightCoordinator:
     """
     Coordinates concurrent identical requests so that simultaneous misses within
     the same authenticated namespace share a single in-flight LLM generation.
-    Followers await the leader's future safely via asyncio.shield.
+    Followers await per-follower bridged futures isolated from sibling cancellation.
     """
 
     def __init__(self) -> None:

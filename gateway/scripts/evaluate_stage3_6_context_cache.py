@@ -652,7 +652,7 @@ async def run_stage3_6_evaluation(
     resolved_db_url: Optional[str] = None
     if use_postgres:
         resolved_db_url = db_url or await resolve_fastembed_database_url()
-        await reset_pg_tables(resolved_db_url)
+        await reset_pg_tables(resolved_db_url, include_runtime_control=True)
 
     env_vars: Dict[str, str] = {
         "CLIENT_API_TOKENS": json.dumps(DEFAULT_CLIENT_TOKENS),

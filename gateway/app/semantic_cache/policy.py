@@ -33,6 +33,7 @@ from .contracts import (
     TRUSTED_RESPONSE_VERIFIER_ID,
     TaskKind,
     VerificationStatus,
+    validate_llm_provider_identity,
 )
 from .context import (
     ContextAssessment,
@@ -486,6 +487,24 @@ class SemanticCachePolicy:
             )
 
         gen_cand = cand_meta.generation_contract
+        _, cand_provider_err = validate_llm_provider_identity(
+            gen_cand.provider,
+            require_registered=False,
+        )
+        cand_model_norm = str(gen_cand.model or "").strip().lower()
+        if cand_provider_err is not None or not cand_model_norm or cand_model_norm == "unknown":
+            code = CompatibilityReasonCode.INVALID_METADATA_FORMAT
+            return CompatibilityDecision(
+                status=CompatibilityStatus.INCOMPATIBLE,
+                reason_code=code,
+                message=(
+                    f"{code}: Candidate generation metadata lacks a valid LLM provider/model "
+                    f"(provider={gen_cand.provider!r}, model={gen_cand.model!r})."
+                ),
+                dimension="generation_provider",
+                evidence={"provider": gen_cand.provider, "model": gen_cand.model},
+            )
+
         if gen_cand.provider != request.provider:
             code = CompatibilityReasonCode.GENERATION_PROVIDER_MISMATCH
             return CompatibilityDecision(
