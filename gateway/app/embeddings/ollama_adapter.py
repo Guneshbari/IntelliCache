@@ -38,6 +38,7 @@ class OllamaEmbeddingProvider(EmbeddingProvider):
         self.base_url = base_url.rstrip("/")
         self.model = model.strip()
         self.timeout_seconds = float(timeout_seconds)
+        self._expected_dimensions = int(dimensions) if dimensions is not None else None
         self._dimensions = int(dimensions) if dimensions is not None else (768 if "nomic" in self.model.lower() else None)
         self._custom_client = client
         self._client: Optional[httpx.AsyncClient] = client
@@ -170,6 +171,11 @@ class OllamaEmbeddingProvider(EmbeddingProvider):
                 provider="ollama",
             )
 
+        if self._expected_dimensions is not None and len(vector) != self._expected_dimensions:
+            raise EmbeddingResponseError(
+                f"Ollama vector dimensions {len(vector)} do not match configured expected dimensions {self._expected_dimensions}.",
+                provider="ollama",
+            )
         model_name = data.get("model") or self.model
         self._dimensions = len(vector)
 
@@ -273,6 +279,11 @@ class OllamaEmbeddingProvider(EmbeddingProvider):
                 if not isinstance(vec, list) or len(vec) == 0:
                     raise EmbeddingResponseError(
                         f"Vector returned in Ollama embeddings[{idx}] is not a valid non-empty array of numbers.",
+                        provider="ollama",
+                    )
+                if self._expected_dimensions is not None and len(vec) != self._expected_dimensions:
+                    raise EmbeddingResponseError(
+                        f"Ollama batch vector dimensions {len(vec)} at index {idx} do not match configured expected dimensions {self._expected_dimensions}.",
                         provider="ollama",
                     )
                 if self._dimensions is None:

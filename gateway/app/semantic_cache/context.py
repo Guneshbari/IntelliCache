@@ -81,6 +81,7 @@ _DEICTIC_ACTION_RE = re.compile(
     r"(?:it|that|this|them|the\s+(?:code|snippet|function|method|class|implementation|script|query|schema|table|config|configuration|endpoint|component|error|response|output))\b|"
     r"make\s+(?:it|that|this)\s+\w+|"
     r"(?:add|apply|attach|append|wire)\b[^\.!\?]{0,60}\bto\s+(?:it|that|this|the\s+(?:code|function|method|class|query|schema|table|endpoint|config|component))\b|"
+    r"\b(?:on|in|for|to|from)\s+that\s+(?:[a-z]+\s+)?(?:table|schema|database|code|function|snippet|endpoint|router|service|component|config|channel|index|setup|deployment)\b|"
     r"(?:what|how)\s+about\s+\S+|"
     r"(?:does|will|would|can|could|is)\s+(?:that|it|this)\s+\w+|"
     r"(?:why|how)\s+(?:does|did|would|can)\s+(?:it|that|this)\b|"
@@ -113,8 +114,8 @@ _CONFIG_SIGNAL_RE = re.compile(
 )
 
 _DECISION_SIGNAL_RE = re.compile(
-    r"\b(?:we\s+(?:use|are\s+using|standardized\s+on)|"
-    r"our\s+(?:[a-z]+\s+)?(?:stack|backend|app|application|project|service|system|api)\s+uses?|"
+    r"\b(?:we\s+(?:use|are\s+using|run|are\s+running|deploy|maintain|standardized\s+on)|"
+    r"our\s+(?:[a-z]+\s+)?(?:stack|backend|app|application|project|service|system|api|database|db|schema|cluster|table|pipeline|worker|router|frontend|gateway|cache)\s+uses?|"
     r"target(?:ing)?\s+(?:python|node|react|fastapi|django|postgresql|postgres|java|go|typescript)|"
     r"always\s+(?:output|return|use|respond|include|exclude)|"
     r"must\s+(?:use|output|return|include|support)|"

@@ -99,6 +99,8 @@ _NON_LANGUAGE_PROPER_NOUNS = frozenset({
     "Nginx", "Redis", "Docker", "Kubernetes", "Postgres", "PostgreSQL", "MySQL", "SQLite",
     "Linux", "Ubuntu", "Debian", "Windows", "macOS", "Unix", "Git", "GitHub", "GitLab",
     "AWS", "GCP", "Azure", "Virtual", "Shadow", "Leaky", "Token", "Round", "Consistent",
+    "Kafka", "Spark", "Elasticsearch", "DynamoDB", "Cassandra", "RabbitMQ", "Asyncpg",
+    "Pgvector", "Pgbouncer", "Pydantic", "FastAPI", "Tokio", "Loom", "Cargo",
 })
 
 _DSL_LANGUAGES = frozenset({"sql", "html", "css"})
@@ -371,24 +373,45 @@ class CompatibilityExtractor:
 
         error_indicators = (
             "traceback", "exception", "stacktrace", "syntax error", "type error",
-            "typeerror", "referenceerror", "nullpointer", "segfault", "fix error",
-            "why do i get ", "error:",
+            "typeerror", "referenceerror", "importerror", "runtimeerror", "keyerror",
+            "valueerror", "attributeerror", "nullpointer", "segfault", "fix error",
+            "why do i get ", "error:", "cause bug", "causes bug", "bug behavior",
+            "deadlock", "circular import", "pool exhaustion", "process crash",
         )
         if any(k in lower for k in error_indicators):
             return DimensionValue(status=MetadataStatus.KNOWN, value=TaskKind.DEBUGGING_EXPLANATION)
 
-        code_markers = (
-            "syntax", "code", "function", "method", "class", "script", "command",
-            "write ", "implement ", "create ", "how to ", "how do i ", "how can i ",
-            "query", "loop", "def ", "SELECT ", "import ", "const ",
+        # Paraphrases explicitly asking for language-idiomatic implementation code ("what is the Python way to ...")
+        if re.search(
+            r"\b(?:what\s+is\s+the\s+(?:[a-zA-Z0-9+#._-]+\s+){1,2}(?:way|idiom)\s+(?:to|for)|"
+            r"show(?:\s+me)?\s+(?:how\s+to|[a-zA-Z0-9+#._-]+\s+code\s+(?:to|for)))\b",
+            lower,
+        ):
+            return DimensionValue(status=MetadataStatus.KNOWN, value=TaskKind.CODE_GENERATION)
+
+        has_code_marker = bool(
+            re.search(
+                r"\b(?:syntax|code|function|functions|method|methods|class|classes|script|scripts|"
+                r"command|commands|write|implement|implementation|create|generate|build|"
+                r"how\s+to|how\s+do\s+i|how\s+can\s+i|sql\s+query|write\s+a\s+query|"
+                r"loop|loops|decorator|helper|snippet)\b",
+                lower,
+            )
+            or any(tok in text for tok in ("def ", "SELECT ", "import ", "const "))
         )
         conceptual_starts = (
             "what is ", "what are ", "explain ", "difference between ", "why does ",
-            "why is ", "why are ", "why should ", "why must ", "when should ",
-            "how does ", "pros and cons ", "time complexity ", "define ", "meaning of ",
+            "why do ", "why is ", "why are ", "why should ", "why must ", "when should ",
+            "when is ", "how does ", "in what way ",
+            "pros and cons ", "time complexity ", "define ", "meaning of ", "describe ",
+            "summarize ", "compare ", "outline ", "list ", "provide ",
+            "return a json ", "return an xml ", "output ",
+            "what causes ", "what distinguishes ",
         )
-        if any(lower.startswith(p) for p in conceptual_starts):
-            if not any(k in lower for k in code_markers):
+        if any(lower.startswith(p) for p in conceptual_starts) or (
+            lower.startswith("how should ") and not re.match(r"^how\s+should\s+(?:i|we|you)\b", lower)
+        ):
+            if not has_code_marker:
                 return DimensionValue(status=MetadataStatus.KNOWN, value=TaskKind.CONCEPTUAL)
 
         return DimensionValue(status=MetadataStatus.KNOWN, value=TaskKind.CODE_GENERATION)
@@ -607,7 +630,7 @@ class CompatibilityExtractor:
         elif (
             re.search(
                 r"\b(?:in|using|with|for)\s+go\b"
-                r"|\bgo\s+(?:v?[0-9]+\.[0-9]+(?:\.[0-9]+)?|code|lang|language|slice|slices|routine|routines|channel|channels|struct|structs|func|package|module|program|runtime|loop)\b"
+                r"|\bgo\s+(?:v?[0-9]+\.[0-9]+(?:\.[0-9]+)?|code|lang|language|slice|slices|routine|routines|channel|channels|struct|structs|func|function|functions|helper|helpers|method|methods|handler|handlers|service|server|client|worker|middleware|endpoint|interface|tool|binary|test|package|module|program|runtime|loop)\b"
                 r"|\bgoroutine",
                 lower,
             )
@@ -1133,8 +1156,14 @@ class CompatibilityExtractor:
             items.append(ConstraintItem(key="hidden_items", operator="equals", value="exclude"))
 
         # 4. Traversal (recursive vs flat)
-        has_rec = bool(re.search(r"\brecursive(?:ly)?\b", lower))
-        has_flat = bool(re.search(r"\b(?:non[\s\-]recursive|flat|shallow)\b", lower))
+        has_rec = bool(re.search(r"(?<!non[\s\-])\brecursive(?:ly)?\b", lower))
+        has_flat = bool(
+            re.search(
+                r"\b(?:non[\s\-]recursive|shallow|flat\s+traversal)\b"
+                r"|\bflat\b(?!\s+(?:list|lists|array|arrays|dict|dicts|map|maps|file|files|table|tables|structure|structures|schema|json|yaml|csv|line|lines))",
+                lower,
+            )
+        )
         if has_rec and has_flat:
             return DimensionValue(status=MetadataStatus.UNKNOWN, value=None)
         if has_rec:

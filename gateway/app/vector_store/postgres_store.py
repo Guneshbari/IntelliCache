@@ -60,6 +60,8 @@ class PostgresVectorStore(BaseVectorStore):
     Provides nearest-neighbour retrieval with cosine distance and similarity scoring.
     """
 
+    _VALID_ITERATIVE_SCAN_MODES = ("off", "strict_order", "relaxed_order")
+
     def __init__(
         self,
         pool: asyncpg.Pool,
@@ -70,6 +72,7 @@ class PostgresVectorStore(BaseVectorStore):
         table_name: str = "vector_records",
         readonly_transaction: bool = False,
         exclude_unmigrated_legacy: bool = False,
+        hnsw_iterative_scan: Optional[str] = "strict_order",
     ):
         if dimensions <= 0:
             raise VectorInvalidError(f"Vector dimensions must be positive, got {dimensions}.")
@@ -77,6 +80,16 @@ class PostgresVectorStore(BaseVectorStore):
             raise VectorInvalidError("Default namespace cannot be empty.")
         if not default_model or not default_model.strip():
             raise VectorInvalidError("Default model cannot be empty.")
+
+        norm_iter: Optional[str] = None
+        if hnsw_iterative_scan is not None:
+            cand_iter = str(hnsw_iterative_scan).strip().lower()
+            if cand_iter not in self._VALID_ITERATIVE_SCAN_MODES:
+                raise VectorInvalidError(
+                    f"Unsupported hnsw_iterative_scan mode '{hnsw_iterative_scan}'; expected one of {self._VALID_ITERATIVE_SCAN_MODES}."
+                )
+            if cand_iter != "off":
+                norm_iter = cand_iter
 
         self.pool = pool
         self.default_namespace = default_namespace.strip()
@@ -86,6 +99,8 @@ class PostgresVectorStore(BaseVectorStore):
         self.table_name = table_name.strip()
         self.readonly_transaction = bool(readonly_transaction)
         self.exclude_unmigrated_legacy = bool(exclude_unmigrated_legacy)
+        self.hnsw_iterative_scan = norm_iter
+        self._iterative_scan_supported: Optional[bool] = None
 
     def _validate_vector_dimensions(self, vector: Sequence[float], context: str = "vector") -> None:
         """Validates that a vector's dimension matches the configured store dimension."""
@@ -570,27 +585,29 @@ class PostgresVectorStore(BaseVectorStore):
         if fail_closed:
             return []
 
+        async def _execute_search_sql(conn: Any, target_sql: str) -> list[Any]:
+            is_asyncpg_conn = getattr(type(conn), "__module__", "").startswith("asyncpg.")
+            use_iter = (self.hnsw_iterative_scan in ("strict_order", "relaxed_order")) and is_asyncpg_conn
+            if self.readonly_transaction or use_iter:
+                async with conn.transaction(readonly=True):
+                    if use_iter:
+                        if self._iterative_scan_supported is None:
+                            setting_val = await conn.fetchval("SELECT current_setting('hnsw.iterative_scan', true)")
+                            self._iterative_scan_supported = isinstance(setting_val, str) and bool(setting_val.strip())
+                        if self._iterative_scan_supported:
+                            await conn.execute(f"SET LOCAL hnsw.iterative_scan = '{self.hnsw_iterative_scan}';")
+                    return await conn.fetch(target_sql, *params)
+            return await conn.fetch(target_sql, *params)
+
         try:
             async with self.pool.acquire() as conn:
                 if exec_combined is not None:
                     try:
-                        if self.readonly_transaction:
-                            async with conn.transaction(readonly=True):
-                                rows = await conn.fetch(exec_combined, *params)
-                        else:
-                            rows = await conn.fetch(exec_combined, *params)
+                        rows = await _execute_search_sql(conn, exec_combined)
                     except asyncpg.UndefinedTableError:
-                        if self.readonly_transaction:
-                            async with conn.transaction(readonly=True):
-                                rows = await conn.fetch(exec_single, *params)
-                        else:
-                            rows = await conn.fetch(exec_single, *params)
+                        rows = await _execute_search_sql(conn, exec_single)
                 else:
-                    if self.readonly_transaction:
-                        async with conn.transaction(readonly=True):
-                            rows = await conn.fetch(exec_single, *params)
-                    else:
-                        rows = await conn.fetch(exec_single, *params)
+                    rows = await _execute_search_sql(conn, exec_single)
 
             results: List[VectorSearchResult] = []
             for row in rows:
@@ -1006,9 +1023,16 @@ class PostgresVectorStore(BaseVectorStore):
             }
 
         async def _run_explain_sql(conn: asyncpg.Connection, target_sql: str) -> list[asyncpg.Record]:
-            if mode_norm is None and ef_search is None:
+            use_iter = self.hnsw_iterative_scan in ("strict_order", "relaxed_order")
+            if mode_norm is None and ef_search is None and not use_iter:
                 return await conn.fetch(f"{explain_cmd}\n{target_sql}", *params)
             async with conn.transaction(readonly=True):
+                if use_iter:
+                    if self._iterative_scan_supported is None:
+                        setting_val = await conn.fetchval("SELECT current_setting('hnsw.iterative_scan', true)")
+                        self._iterative_scan_supported = isinstance(setting_val, str) and bool(setting_val.strip())
+                    if self._iterative_scan_supported:
+                        await conn.execute(f"SET LOCAL hnsw.iterative_scan = '{self.hnsw_iterative_scan}';")
                 if ef_search is not None:
                     await conn.execute(f"SET LOCAL hnsw.ef_search = {int(ef_search)};")
                 if mode_norm is None:

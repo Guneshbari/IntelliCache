@@ -79,29 +79,48 @@ _SENSITIVE_PATTERNS = [
 # Technical & programming keywords, languages, frameworks, and syntax indicators
 _TECHNICAL_KEYWORDS = {
     # Languages & runtimes
-    "python", "javascript", "typescript", "rust", "golang", "go", "java", "c++",
+    "python", "python3", "javascript", "typescript", "rust", "golang", "go", "java", "c++",
     "c#", "c", "sql", "html", "css", "bash", "shell", "sh", "zsh", "powershell",
     "php", "ruby", "swift", "kotlin", "scala", "r", "perl", "lua", "elixir",
     "dart", "haskell", "clojure", "erlang", "zig", "ocaml", "solidity", "groovy",
-    # Frameworks, libraries & tools
+    "bun", "deno", "jvm", "cpython", "pypy", "tokio", "asyncpg", "cargo",
+    # Frameworks, libraries & infrastructure tools
     "react", "vue", "angular", "next.js", "nextjs", "fastapi", "flask", "django",
-    "express", "node", "nodejs", "spring", "docker", "dockerfile", "kubernetes",
+    "express", "node", "nodejs", "node.js", "spring", "docker", "dockerfile", "kubernetes",
     "k8s", "git", "github", "postgres", "postgresql", "mysql", "sqlite", "redis",
+    "pgvector", "pgbouncer", "nginx", "caddy", "envoy", "haproxy", "kafka", "rabbitmq",
+    "spark", "elasticsearch", "dynamodb", "cassandra", "mongodb", "memcached",
     "linux", "ubuntu", "debian", "arch", "webpack", "vite", "vitest", "pytest",
     "pydantic", "sqlalchemy", "pandas", "numpy", "pytorch", "tensorflow", "prisma",
-    "nestjs", "svelte", "laravel", "rails", "dom", "vdom",
-    # Concepts & queries
+    "nestjs", "svelte", "laravel", "rails", "dom", "vdom", "uvicorn", "gunicorn",
+    "strace", "tcpdump", "wireshark", "ebpf", "bpf", "terraform", "helm", "serde",
+    # Concepts, storage & systems queries
     "algorithm", "function", "class", "method", "variable", "interface", "struct",
     "array", "list", "dict", "hashmap", "queue", "stack", "tree", "graph",
     "pointer", "reference", "recursion", "async", "await", "coroutine", "thread",
-    "mutex", "lock", "concurrency", "deadlock", "race condition", "regex",
-    "regular expression", "endpoint", "api", "rest", "graphql", "json", "yaml",
-    "xml", "http", "https", "status code", "header", "payload", "jwt",
+    "mutex", "lock", "locking", "concurrency", "deadlock", "race condition", "regex",
+    "regular expression", "endpoint", "endpoints", "api", "rest", "graphql", "grpc",
+    "json", "jsonb", "yaml", "xml", "csv", "toml", "http", "https", "sse", "websocket",
+    "status code", "header", "headers", "payload", "jwt", "hmac", "sha256", "sha-256",
+    "hnsw", "index", "indexes", "indexing", "btree", "b-tree", "gin", "gist", "vector",
+    "embedding", "embeddings", "sequential", "scan", "scans", "bloom", "sstable", "lsm",
+    "shard", "sharding", "partition", "partitions", "partitioned", "partitioning",
+    "replication", "idempotency", "idempotent", "hashing", "hash", "fencing", "lease",
+    "tls", "ssl", "etag", "cookie", "cookies", "samesite", "csrf", "xss", "csp", "cors",
+    "oauth", "oidc", "rls", "rbac", "upstream", "keepalive", "proxy", "cache", "caching",
+    "eviction", "ttl", "lru", "lfu", "timeout", "timeouts", "backoff", "retry", "retries",
+    "circuit", "breaker", "latency", "throughput", "transaction", "transactions",
+    "isolation", "serializable", "mvcc", "wal", "vacuum", "schema", "migration", "migrations",
+    "query", "queries", "serialize", "deserialization", "deserialize", "decorator",
+    "generator", "closure", "lambda", "dataclass", "generic", "generics", "trait", "traits",
+    "goroutine", "webhook", "dlq", "bm25", "cqrs", "explain", "analyze", "buffers",
+    "tcp", "udp", "dns", "socket", "sockets", "econnrefused", "etimedout", "rst",
     # Error & debugging terms
-    "error", "exception", "traceback", "stacktrace", "bug", "syntax error",
-    "type error", "typeerror", "referenceerror", "nullpointer", "segfault",
+    "error", "errors", "exception", "exceptions", "traceback", "stacktrace", "bug",
+    "syntax error", "type error", "typeerror", "referenceerror", "importerror",
+    "runtimeerror", "keyerror", "valueerror", "attributeerror", "nullpointer", "segfault",
     "segmentation fault", "undefined", "nan", "debug", "refactor", "optimize",
-    "implementation", "implement", "unit test", "mock", "patch",
+    "implementation", "implement", "unit test", "mock", "patch", "crash", "crashing",
 }
 
 _CODE_SYNTAX_MARKERS = [
@@ -333,15 +352,21 @@ class SemanticCachePolicy:
             if marker in text:
                 return True
 
-        # Tokenize words for keyword matching
+        # Tokenize words for keyword matching (including versioned tech tokens like c++11)
         words = set(re.findall(r"[a-zA-Z0-9_#\+\.\-]+", text.lower()))
         if words.intersection(_TECHNICAL_KEYWORDS):
+            return True
+        if any(w.startswith("c++") or w.startswith("python") or w.startswith("node.js") for w in words):
+            return True
+
+        # Snake_case technical config/API identifiers (e.g. proxy_http_version, ssl_session_cache, busy_timeout)
+        if re.search(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b", text):
             return True
 
         # Common programming question structure ("how to ...", "how do i ...", "write a function ...")
         lower_text = text.lower()
         if any(lower_text.startswith(prefix) for prefix in ("how to ", "how do i ", "write a ", "implement ", "explain ")):
-            if any(term in lower_text for term in ("code", "script", "program", "query", "loop", "error", "file", "test", "data")):
+            if any(term in lower_text for term in ("code", "script", "program", "query", "loop", "error", "file", "test", "data", "protocol", "network", "packet", "storage", "memory", "cluster")):
                 return True
 
         return False

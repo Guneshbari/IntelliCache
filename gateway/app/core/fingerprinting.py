@@ -94,6 +94,7 @@ def generate_fingerprint(
 
 
 RESPONSE_AFFECTING_METADATA_KEYS = (
+    "system_prompt",
     "json_schema",
     "output_schema",
     "response_schema",
@@ -119,6 +120,8 @@ def _normalize_exact_constraint_value(key: str, val: Any) -> Any:
             return sorted({str(item).strip() for item in val if str(item).strip()})
     if key in ("output_format", "strict_format", "markup") and isinstance(val, str):
         return val.strip().lower()
+    if key == "system_prompt" and isinstance(val, str):
+        return normalize_text(val)
     if key in ("max_words", "max_chars") and not isinstance(val, bool):
         try:
             return int(str(val).strip())

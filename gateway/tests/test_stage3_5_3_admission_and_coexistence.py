@@ -942,6 +942,7 @@ class TestStage353EndToEndInMemory(unittest.IsolatedAsyncioTestCase):
 
         # 2. Every allowlisted response-affecting key MUST isolate exact fingerprints when differing
         sample_values = {
+            "system_prompt": "Be concise.",
             "json_schema": {"type": "object", "properties": {"a": {"type": "integer"}}},
             "output_schema": {"type": "object", "properties": {"b": {"type": "string"}}},
             "response_schema": {"type": "object", "properties": {"c": {"type": "boolean"}}},
