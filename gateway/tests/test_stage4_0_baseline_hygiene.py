@@ -870,6 +870,60 @@ class TestWP402AndWP403PostgresIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(asyncio.run(_count_runtime_control_rows()), (0, 0, 0))
             self.assertFalse(get_semantic_serving_controller().is_serving_enabled())
 
+    def test_stage354_scenario_e_teardown_resets_controller_even_if_create_pool_fails(self):
+        import asyncio
+        from tests.test_stage3_5_4_serving_and_privacy import TestStage354HttpAndScenarios
+
+        db_url = _resolve_test_db_url()
+        assert db_url is not None
+
+        async def _probe_dim() -> int:
+            pool = await asyncpg.create_pool(dsn=db_url, min_size=1, max_size=2)
+            try:
+                await run_migrations(pool)
+                return await _detect_existing_vector_dim(pool)
+            finally:
+                await pool.close()
+
+        async def _cleanup_after_simulated_teardown_outage() -> None:
+            pool = await asyncpg.create_pool(dsn=db_url, min_size=1, max_size=2)
+            try:
+                async with pool.acquire() as conn:
+                    await conn.execute(
+                        "TRUNCATE TABLE semantic_runtime_namespace_overrides, semantic_runtime_control CASCADE"
+                    )
+            finally:
+                await pool.close()
+
+        if asyncio.run(_probe_dim()) != 768:
+            self.skipTest("Stage 3.5.4 Scenario E targets 768-d PostgreSQL schema.")
+
+        real_create_pool = asyncpg.create_pool
+        probe_or_teardown_calls = 0
+
+        async def _create_pool_failing_in_teardown(*args, **kwargs):
+            nonlocal probe_or_teardown_calls
+            if kwargs.get("min_size") == 1 and kwargs.get("max_size") == 2:
+                probe_or_teardown_calls += 1
+                if probe_or_teardown_calls >= 2:
+                    raise ConnectionError("pg down during teardown")
+            return await real_create_pool(*args, **kwargs)
+
+        case = TestStage354HttpAndScenarios("test_scenario_e_live_postgres_multi_principal_http_and_restart")
+        try:
+            with patch.dict(os.environ, {"TEST_DATABASE_URL": db_url}, clear=False):
+                with patch("asyncpg.create_pool", side_effect=_create_pool_failing_in_teardown):
+                    with patch.object(
+                        TestClient,
+                        "post",
+                        side_effect=RuntimeError("injected scenario E failure"),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "injected scenario E failure"):
+                            case.test_scenario_e_live_postgres_multi_principal_http_and_restart()
+            self.assertFalse(get_semantic_serving_controller().is_serving_enabled())
+        finally:
+            asyncio.run(_cleanup_after_simulated_teardown_outage())
+
 
 if __name__ == "__main__":
     unittest.main()

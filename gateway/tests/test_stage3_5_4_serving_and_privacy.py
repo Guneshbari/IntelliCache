@@ -1486,8 +1486,9 @@ class TestStage354HttpAndScenarios(unittest.TestCase):
                 reset_semantic_serving_controller()
 
         async def _teardown_scenario_e_state() -> None:
-            pool = await asyncpg.create_pool(db_url, min_size=1, max_size=2)
+            pool = None
             try:
+                pool = await asyncpg.create_pool(db_url, min_size=1, max_size=2)
                 async with pool.acquire() as conn:
                     await conn.execute("DELETE FROM semantic_variant_records WHERE cache_namespace = 'scen_e_alpha'")
                     await conn.execute("DELETE FROM vector_records WHERE cache_namespace = 'scen_e_alpha'")
@@ -1495,8 +1496,14 @@ class TestStage354HttpAndScenarios(unittest.TestCase):
                     await conn.execute(
                         "TRUNCATE TABLE semantic_runtime_namespace_overrides, semantic_runtime_control CASCADE"
                     )
+            except Exception:
+                pass
             finally:
-                await pool.close()
+                if pool is not None:
+                    try:
+                        await pool.close()
+                    except Exception:
+                        pass
                 reset_semantic_serving_controller()
                 reload_settings()
 
