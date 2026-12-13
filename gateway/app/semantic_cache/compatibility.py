@@ -371,6 +371,15 @@ class CompatibilityExtractor:
             return DimensionValue(status=MetadataStatus.UNKNOWN, value=None)
         lower = text.lower()
 
+        # Strip negated/avoidance exception mentions ("without KeyError", "without raising KeyError", "avoid TypeError")
+        # before debugging classification so idiom/safe-lookup questions are not misclassified as debugging.
+        lower_for_error = re.sub(
+            r"\b(?:without\s+(?:(?:raising|throwing|triggering|causing)\s+)?|avoid(?:ing)?\s+|prevent(?:ing)?\s+|instead\s+of\s+(?:(?:raising|throwing)\s+)?)"
+            r"(?:a\s+|an\s+)?(?:syntax\s+error|type\s+error|typeerror|referenceerror|importerror|runtimeerror|keyerror|valueerror|attributeerror|nullpointer|errors?|exceptions?)\b",
+            " ",
+            lower,
+        )
+
         error_indicators = (
             "traceback", "exception", "stacktrace", "syntax error", "type error",
             "typeerror", "referenceerror", "importerror", "runtimeerror", "keyerror",
@@ -378,7 +387,13 @@ class CompatibilityExtractor:
             "why do i get ", "error:", "cause bug", "causes bug", "bug behavior",
             "deadlock", "circular import", "pool exhaustion", "process crash",
         )
-        if any(k in lower for k in error_indicators):
+        if any(k in lower_for_error for k in error_indicators) or re.search(
+            r"\bcaus(?:e|es|ing)\s+(?:a\s+)?bug\b"
+            r"|\bexit\s+code\s+[1-9]\d*\b"
+            r"|\bunhandled\s+(?:rejected\s+)?promise"
+            r"|\bwhy\s+(?:does|do|is|did)\b[^.?]*\bcrash(?:es|ing)?\b",
+            lower_for_error,
+        ):
             return DimensionValue(status=MetadataStatus.KNOWN, value=TaskKind.DEBUGGING_EXPLANATION)
 
         # Paraphrases explicitly asking for language-idiomatic implementation code ("what is the Python way to ...")
@@ -391,13 +406,14 @@ class CompatibilityExtractor:
 
         has_code_marker = bool(
             re.search(
-                r"\b(?:syntax|code|function|functions|method|methods|class|classes|script|scripts|"
-                r"command|commands|write|implement|implementation|create|generate|build|"
-                r"how\s+to|how\s+do\s+i|how\s+can\s+i|sql\s+query|write\s+a\s+query|"
-                r"loop|loops|decorator|helper|snippet)\b",
+                r"\b(?:syntax|how\s+to|how\s+do\s+i|how\s+can\s+i|sql\s+query|"
+                r"write\s+(?:a|an|the)\s+(?:[a-z]+\s+){0,2}(?:function|class|method|script|program|query|helper|snippet|code)|"
+                r"implement|implementation|generate\s+(?:a|an|code)|"
+                r"code\s+snippet|helper\s+function|(?:python|bash|shell|js|javascript|typescript|rust|go)\s+(?:code|script|function|snippet)|"
+                r"decorator)\b",
                 lower,
             )
-            or any(tok in text for tok in ("def ", "SELECT ", "import ", "const "))
+            or any(tok in text for tok in ("def ", "SELECT ", "import ", "const ", "```"))
         )
         conceptual_starts = (
             "what is ", "what are ", "explain ", "difference between ", "why does ",
@@ -408,8 +424,24 @@ class CompatibilityExtractor:
             "return a json ", "return an xml ", "output ",
             "what causes ", "what distinguishes ",
         )
-        if any(lower.startswith(p) for p in conceptual_starts) or (
-            lower.startswith("how should ") and not re.match(r"^how\s+should\s+(?:i|we|you)\b", lower)
+        is_conceptual_how_do = bool(re.match(r"^how\s+do\s+(?!i\b|we\b|you\b)", lower))
+        is_conceptual_show_cfg = bool(
+            lower.startswith("show ")
+            and re.search(
+                r"\b(?:configuration|fields?|settings?|options?|status\s+codes?)\b",
+                lower,
+            )
+            and re.search(r"\b(?:json|yaml|xml|csv)\b", lower)
+            and not re.search(
+                r"\b(?:how\s+to|function|class|method|snippet|script|implement|python|javascript|typescript|rust|go|golang|java|sql)\b",
+                lower,
+            )
+        )
+        if (
+            any(lower.startswith(p) for p in conceptual_starts)
+            or is_conceptual_how_do
+            or is_conceptual_show_cfg
+            or (lower.startswith("how should ") and not re.match(r"^how\s+should\s+(?:i|we|you)\b", lower))
         ):
             if not has_code_marker:
                 return DimensionValue(status=MetadataStatus.KNOWN, value=TaskKind.CONCEPTUAL)
@@ -630,7 +662,7 @@ class CompatibilityExtractor:
         elif (
             re.search(
                 r"\b(?:in|using|with|for)\s+go\b"
-                r"|\bgo\s+(?:v?[0-9]+\.[0-9]+(?:\.[0-9]+)?|code|lang|language|slice|slices|routine|routines|channel|channels|struct|structs|func|function|functions|helper|helpers|method|methods|handler|handlers|service|server|client|worker|middleware|endpoint|interface|tool|binary|test|package|module|program|runtime|loop)\b"
+                r"|\bgo\s+(?:v?[0-9]+\.[0-9]+(?:\.[0-9]+)?|code|lang|language|slice|slices|routine|routines|channel|channels|struct|structs|func|function|functions|helper|helpers|method|methods|handler|handlers|service|server|client|worker|middleware|endpoint|interface|tool|binary|container|cli|compiler|test|package|module|program|runtime|loop)\b"
                 r"|\bgoroutine",
                 lower,
             )
@@ -655,7 +687,7 @@ class CompatibilityExtractor:
             matched.add("python")
         if re.search(r"\btypescript\b|\bts\b", lower):
             matched.add("typescript")
-        if re.search(r"\bjavascript\b|\bjs\b", lower) or (
+        if re.search(r"\bjavascript\b|(?<!\.)\bjs\b", lower) or (
             re.search(r"\bnode(?:\.js)?\b|\bnodejs\b", lower) and "typescript" not in matched
         ):
             matched.add("javascript")
@@ -712,11 +744,29 @@ class CompatibilityExtractor:
         if re.search(r"\bcss\b", lower):
             matched.add("css")
 
-        # Handle embedded SQL query inside a single host language (e.g. "SQL query in Python")
-        if len(matched) > 1 and "sql" in matched:
+        # Resolve unambiguous single-ecosystem frameworks and dependencies early
+        # so database server names (e.g. PostgreSQL) alongside a host client library
+        # (e.g. asyncpg -> python) resolve to the host language rather than 'sql'.
+        inferred_from_fw = (
+            self.FRAMEWORK_UNAMBIGUOUS_LANGUAGES.get(framework) if framework else None
+        )
+        inferred_from_deps = {
+            self.DEPENDENCY_UNAMBIGUOUS_LANGUAGES[d]
+            for d in dep_names
+            if d in self.DEPENDENCY_UNAMBIGUOUS_LANGUAGES
+        }
+        if inferred_from_fw:
+            inferred_from_deps.add(inferred_from_fw)
+
+        # Handle embedded SQL query / DB server inside a single host language (e.g. "SQL query in Python", "asyncpg and PostgreSQL")
+        if "sql" in matched:
             non_dsl = matched - _DSL_LANGUAGES
             if len(non_dsl) == 1:
                 return DimensionValue(status=MetadataStatus.KNOWN, value=next(iter(non_dsl)))
+            if len(non_dsl) == 0 and len(inferred_from_deps) == 1:
+                return DimensionValue(status=MetadataStatus.KNOWN, value=next(iter(inferred_from_deps)))
+            if len(non_dsl) == 0 and len(inferred_from_deps) > 1:
+                return DimensionValue(status=MetadataStatus.UNKNOWN, value=None)
 
         if len(matched) > 1:
             return DimensionValue(status=MetadataStatus.UNKNOWN, value=None)
@@ -747,16 +797,6 @@ class CompatibilityExtractor:
             return DimensionValue(status=MetadataStatus.KNOWN, value="java")
 
         # 6. Unambiguous single-ecosystem frameworks and dependencies
-        inferred_from_fw = (
-            self.FRAMEWORK_UNAMBIGUOUS_LANGUAGES.get(framework) if framework else None
-        )
-        inferred_from_deps = {
-            self.DEPENDENCY_UNAMBIGUOUS_LANGUAGES[d]
-            for d in dep_names
-            if d in self.DEPENDENCY_UNAMBIGUOUS_LANGUAGES
-        }
-        if inferred_from_fw:
-            inferred_from_deps.add(inferred_from_fw)
         if len(inferred_from_deps) > 1:
             return DimensionValue(status=MetadataStatus.UNKNOWN, value=None)
         if len(inferred_from_deps) == 1:
@@ -941,7 +981,7 @@ class CompatibilityExtractor:
             re.search(r"\b(?:async|asynchronous(?:ly)?|asyncio|asyncpg|await|coroutine|non[\s\-]blocking|aiohttp|async\s+def)\b", lower)
         )
         has_sync = bool(
-            re.search(r"\b(?:sync|synchronous(?:ly)?|blocking|requests\.get)\b", lower)
+            re.search(r"(?<!non[\s\-])\b(?:sync|synchronous(?:ly)?|blocking)\b|\brequests\.get\b", lower)
         )
         if has_async and has_sync:
             return DimensionValue(status=MetadataStatus.UNKNOWN, value=None)

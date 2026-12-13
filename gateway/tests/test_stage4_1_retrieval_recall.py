@@ -42,7 +42,10 @@ from app.embeddings.factory import EmbeddingProviderFactory  # noqa: E402
 from app.embeddings.fastembed_adapter import FastEmbedProvider  # noqa: E402
 from app.embeddings.ollama_adapter import OllamaEmbeddingProvider  # noqa: E402
 from app.providers.interfaces import LLMProvider  # noqa: E402
-from app.semantic_cache.compatibility import CompatibilityExtractor  # noqa: E402
+from app.semantic_cache.compatibility import (  # noqa: E402
+    CompatibilityExtractor,
+    compare_compatibility_decision,
+)
 from app.semantic_cache.context import analyze_request_context  # noqa: E402
 from app.semantic_cache.contracts import (  # noqa: E402
     CompatibilityReasonCode,
@@ -387,6 +390,132 @@ class TestStage41OfflineRetrievalAndCompatibilityRegressions(unittest.TestCase):
             target_in_compatible_pool=True,
         )
         self.assertEqual(below_thresh, "embedding_similarity_below_threshold")
+
+    def test_stage4_1_1_compatibility_and_extraction_regressions(self) -> None:
+        """WP4.1.1.B: narrow extraction fixes with positive and negative controls."""
+        # 1. HO_EXACT_03 & HO_CONC_02: 'How do <non-I/we/you> ...' -> CONCEPTUAL, while 'How do I ...' -> CODE_GENERATION
+        m_ts_seed = self.extractor.extract_from_text(
+            "How do TypeScript utility types Pick and Omit work on object interfaces?",
+            configured_model=FASTEMBED_MODEL,
+        )
+        m_ts_probe = self.extractor.extract_from_text(
+            "Explain how Pick and Omit construct derived interface types in TypeScript.",
+            configured_model=FASTEMBED_MODEL,
+        )
+        self.assertEqual(m_ts_seed.task_kind.value, TaskKind.CONCEPTUAL)
+        self.assertEqual(m_ts_probe.task_kind.value, TaskKind.CONCEPTUAL)
+        self.assertEqual(compare_compatibility_decision(m_ts_probe, m_ts_seed).status, CompatibilityStatus.COMPATIBLE)
+
+        m_tls = self.extractor.extract_from_text(
+            "How do TLS session tickets and server-side session caching avoid repeating full asymmetric handshakes?",
+            configured_model=FASTEMBED_MODEL,
+        )
+        self.assertEqual(m_tls.task_kind.value, TaskKind.CONCEPTUAL)
+
+        # Negative control: 'How do I ...' remains CODE_GENERATION
+        m_how_i = self.extractor.extract_from_text("How do I pick keys in TypeScript?", configured_model=FASTEMBED_MODEL)
+        self.assertEqual(m_how_i.task_kind.value, TaskKind.CODE_GENERATION)
+
+        # 2. HO_CONC_01 & HO_CONC_03: conceptual prose with 'write', 'command', 'inline script injection' -> CONCEPTUAL
+        for q in (
+            "How does Command Query Responsibility Segregation (CQRS) separate write validation from read views?",
+            "Explain why CQRS decouples write command models from denormalized read query projections.",
+            "In what way does CSP browser enforcement restrict inline script injection and block XSS?",
+        ):
+            meta = self.extractor.extract_from_text(q, configured_model=FASTEMBED_MODEL)
+            self.assertEqual(meta.task_kind.value, TaskKind.CONCEPTUAL, msg=q)
+            self.assertEqual(meta.dimensions["language"].status, MetadataStatus.NOT_APPLICABLE, msg=q)
+
+        # Negative control: explicit code-generation with conceptual starter remains CODE_GENERATION
+        m_exp_code = self.extractor.extract_from_text(
+            "Explain how to write a Python function to parse CSV files.",
+            configured_model=FASTEMBED_MODEL,
+        )
+        self.assertEqual(m_exp_code.task_kind.value, TaskKind.CODE_GENERATION)
+
+        # 3. HO_FMT_02: declarative YAML config 'Show ... configuration in YAML format' -> CONCEPTUAL; Python 'Show model config' -> CODE_GENERATION
+        m_yaml_cfg = self.extractor.extract_from_text(
+            "Show Docker Compose container healthcheck configuration in YAML format.",
+            configured_model=FASTEMBED_MODEL,
+        )
+        self.assertEqual(m_yaml_cfg.task_kind.value, TaskKind.CONCEPTUAL)
+        self.assertEqual(m_yaml_cfg.dimensions["output_format"].value, "yaml")
+
+        m_py_cfg = self.extractor.extract_from_text(
+            "Show model config in Python with pydantic v1",
+            configured_model=FASTEMBED_MODEL,
+        )
+        self.assertEqual(m_py_cfg.task_kind.value, TaskKind.CODE_GENERATION)
+
+        # 4. HO_DBG_01 & HO_DBG_02: debugging cues ('causing a bug', 'crash ... exit code 1')
+        m_dbg1 = self.extractor.extract_from_text(
+            "Why do Python lambda functions created inside a for loop capture the same final variable value causing a bug?",
+            configured_model=FASTEMBED_MODEL,
+        )
+        m_dbg2 = self.extractor.extract_from_text(
+            "Why does an unhandled rejected Promise crash Node.js processes with error exit code 1?",
+            configured_model=FASTEMBED_MODEL,
+        )
+        self.assertEqual(m_dbg1.task_kind.value, TaskKind.DEBUGGING_EXPLANATION)
+        self.assertEqual(m_dbg2.task_kind.value, TaskKind.DEBUGGING_EXPLANATION)
+
+        # 5. HO_PHR_02: negated exception ('without raising KeyError') stays CODE_GENERATION, while 'fix a KeyError' stays DEBUGGING_EXPLANATION
+        m_phr2 = self.extractor.extract_from_text(
+            "What is the Python idiom for checking dictionary key presence without raising KeyError?",
+            configured_model=FASTEMBED_MODEL,
+        )
+        self.assertEqual(m_phr2.task_kind.value, TaskKind.CODE_GENERATION)
+        m_dbg_key = self.extractor.extract_from_text(
+            "How do I fix a KeyError in Python?",
+            configured_model=FASTEMBED_MODEL,
+        )
+        self.assertEqual(m_dbg_key.task_kind.value, TaskKind.DEBUGGING_EXPLANATION)
+
+        # 6. HO_DBG_04: host dependency ('asyncpg' -> python) wins over DB server name ('PostgreSQL'), while pure SQL stays 'sql'
+        m_asyncpg = self.extractor.extract_from_text(
+            "How to diagnose and fix leaked database connections causing pool exhaustion errors in asyncpg and PostgreSQL?",
+            configured_model=FASTEMBED_MODEL,
+        )
+        self.assertEqual(m_asyncpg.dimensions["language"].value, "python")
+        m_sql = self.extractor.extract_from_text(
+            "How to perform an atomic PostgreSQL SQL upsert when a unique key already exists?",
+            configured_model=FASTEMBED_MODEL,
+        )
+        self.assertEqual(m_sql.dimensions["language"].value, "sql")
+
+        # 7. HO_NEGVER_01: Next.js + TypeScript does not leak '.js' as javascript; Next.js 15 vs 13 is INCOMPATIBLE
+        m_next15 = self.extractor.extract_from_text(
+            "Configure dynamic route metadata export in Next.js 15 TypeScript App Router.",
+            configured_model=FASTEMBED_MODEL,
+        )
+        m_next13 = self.extractor.extract_from_text(
+            "Configure dynamic route metadata export in Next.js 13 TypeScript App Router.",
+            configured_model=FASTEMBED_MODEL,
+        )
+        self.assertEqual(m_next15.dimensions["language"].value, "typescript")
+        self.assertEqual(m_next13.dimensions["language"].value, "typescript")
+        d_next = compare_compatibility_decision(m_next13, m_next15)
+        self.assertEqual(d_next.status, CompatibilityStatus.INCOMPATIBLE)
+        self.assertEqual(d_next.reason_code, CompatibilityReasonCode.FRAMEWORK_VERSION_MISMATCH)
+
+        # Negative control: Next.js without explicit language remains UNKNOWN for CODE_GENERATION
+        m_next_ambig = self.extractor.extract_from_text("Write a Next.js App Router page.", configured_model=FASTEMBED_MODEL)
+        self.assertEqual(m_next_ambig.dimensions["language"].status, MetadataStatus.UNKNOWN)
+
+        # 8. HO_NEGCST_02: 'non-blocking' is async, not UNKNOWN; sync blocking vs async non-blocking is INCOMPATIBLE
+        m_sync = self.extractor.extract_from_text("Implement a synchronous blocking file reader in Python.", configured_model=FASTEMBED_MODEL)
+        m_async = self.extractor.extract_from_text("Implement an asynchronous non-blocking file reader in Python.", configured_model=FASTEMBED_MODEL)
+        self.assertEqual(m_sync.dimensions["execution_model"].value, "sync")
+        self.assertEqual(m_async.dimensions["execution_model"].value, "async")
+        d_exec = compare_compatibility_decision(m_async, m_sync)
+        self.assertEqual(d_exec.status, CompatibilityStatus.INCOMPATIBLE)
+        self.assertEqual(d_exec.reason_code, CompatibilityReasonCode.EXECUTION_MODEL_MISMATCH)
+
+        # Negative control: Go container detects Go, and 'Python or Go' fails closed as UNKNOWN
+        m_go_ctr = self.extractor.extract_from_text("Write a Go container entrypoint.", configured_model=FASTEMBED_MODEL)
+        self.assertEqual(m_go_ctr.dimensions["language"].value, "go")
+        m_py_or_go = self.extractor.extract_from_text("Write a helper in Python or Go container.", configured_model=FASTEMBED_MODEL)
+        self.assertEqual(m_py_or_go.dimensions["language"].status, MetadataStatus.UNKNOWN)
 
 
 class TestStage41EmbeddingAndVectorSpaceIsolation(unittest.IsolatedAsyncioTestCase):
