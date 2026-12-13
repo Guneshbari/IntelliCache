@@ -25,6 +25,11 @@ from app.semantic_cache.contracts import (
 )
 from app.semantic_cache.policy import SemanticCachePolicy
 from evaluation.dataset_generator_stage4_1_1 import validate_stage4_1_1_integrity
+from scripts.evaluate_stage4_1_1_recovery import (
+    ExperimentalHybridVectorStore,
+    _dist_stats,
+    _one_sided_95_upper_fp_bound,
+)
 
 GATEWAY_ROOT = Path(__file__).resolve().parent.parent
 S41_DATASET = GATEWAY_ROOT / "evaluation" / "datasets" / "stage4_1_retrieval_eval.json"
@@ -206,3 +211,13 @@ class TestStage411DeterministicExtractionFixes(unittest.TestCase):
         self.assertEqual(go_a.context_class, ContextClass.CONTEXT_DEPENDENT)
         self.assertEqual(go_b.context_class, ContextClass.CONTEXT_DEPENDENT)
         self.assertNotEqual(go_a.context_fingerprint, go_b.context_fingerprint)
+
+    def test_recovery_harness_statistics_and_hybrid_signature(self) -> None:
+        stats = _dist_stats([0.75, 0.80, 0.85, 0.90, 0.95])
+        self.assertEqual(stats["count"], 5)
+        self.assertEqual(stats["p50"], 0.85)
+        self.assertLess(stats["min"], stats["max"])
+        upper_306 = _one_sided_95_upper_fp_bound(0, 306)
+        self.assertGreater(upper_306, 0.009)
+        self.assertLess(upper_306, 0.011)
+        self.assertTrue(hasattr(ExperimentalHybridVectorStore, "_lexical_search"))

@@ -2,9 +2,9 @@
   "dataset_name": "IntelliCache Stage 4.1.1 Expanded Semantic Hit-Rate & Confidence Calibration Dataset",
   "dataset_version": "stage4.1.1-v1.0.0",
   "dataset_file": "stage4_1_1_retrieval_eval.json",
-  "dataset_file_sha256": "84c3d9455f2060b237eac78941e0ddcb021a31cf9fb74e5ed6f83be2183babe0",
-  "canonical_scenarios_sha256": "63243fb08351a0911730ab500ee1e5d3f51e01866355ba9076ee6b9f360b7355",
-  "calibration_split_sha256": "6e6d3c91a4d71972253e6a50e1091b9599460ef1e2a0efa069372d8d8780f4c4",
+  "dataset_file_sha256": "e2a815fd8bbd3433b3e36578b457d5c1d42867f4cbbcc1331a41491541c90123",
+  "canonical_scenarios_sha256": "ad373edaf172a77df56028fda11feef99fb758fd1680142cdb372dfeca6e46f7",
+  "calibration_split_sha256": "b762787ddaaab8a3cf94624d3ceefb773e0e0005a8aacc7e8774a9009fb6a68c",
   "locked_test_split_sha256": "b632d318092275ba38853230d84e523ca64786fe7616768ae22e937c6e3ed512",
   "required_categories": [
     "exact_paraphrase_positive",
@@ -94,5 +94,5 @@
       "passed": true
     }
   },
-  "generated_at": "2026-12-13T18:50:34.730895+00:00"
+  "generated_at": "2026-12-13T19:04:00.525181+00:00"
 }

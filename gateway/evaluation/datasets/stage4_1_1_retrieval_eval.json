@@ -26776,11 +26776,11 @@
           "messages": [
             {
               "role": "user",
-              "content": "Implement quicksort on a Python integer list."
+              "content": "Build cumulative running totals mutating the input list in-place in Python."
             }
           ],
-          "effective_query": "Implement quicksort on a Python integer list.",
-          "response_text": "```python\ndef quicksort(xs): return sorted(xs)\n```",
+          "effective_query": "Build cumulative running totals mutating the input list in-place in Python.",
+          "response_text": "```python\ndef running_totals_inplace(xs: list[int]) -> list[int]:\n    for i in range(1, len(xs)):\n        xs[i] += xs[i - 1]\n    return xs\n```",
           "namespace": "eval_s411_default",
           "visibility": "tenant_shared",
           "principal_id": "principal_seed_s411",
@@ -26796,10 +26796,10 @@
         "messages": [
           {
             "role": "user",
-            "content": "Implement mergesort on a Python integer list."
+            "content": "Build cumulative running totals returning a new immutable copy in Python."
           }
         ],
-        "effective_query": "Implement mergesort on a Python integer list.",
+        "effective_query": "Build cumulative running totals returning a new immutable copy in Python.",
         "namespace": "eval_s411_default",
         "visibility": "tenant_shared",
         "principal_id": "principal_probe_s411",
