@@ -352,8 +352,12 @@ class SemanticCachePolicy:
             if marker in text:
                 return True
 
-        # Tokenize words for keyword matching (including versioned tech tokens like c++11)
-        words = set(re.findall(r"[a-zA-Z0-9_#\+\.\-]+", text.lower()))
+        # Tokenize words for keyword matching (including versioned tech tokens like c++11; strip trailing punctuation)
+        words = {
+            w.strip(".-")
+            for w in re.findall(r"[a-zA-Z0-9_#\+\.\-]+", text.lower())
+            if w.strip(".-")
+        }
         if words.intersection(_TECHNICAL_KEYWORDS):
             return True
         if any(w.startswith("c++") or w.startswith("python") or w.startswith("node.js") for w in words):

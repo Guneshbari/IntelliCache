@@ -290,6 +290,29 @@ class CompatibilityExtractor:
                         if isinstance(hint_deps.value, list):
                             dep_names = {d.name for d in hint_deps.value if isinstance(d, DependencyItem)}
 
+                    elif (
+                        deps_dim.status == MetadataStatus.KNOWN
+                        and isinstance(deps_dim.value, list)
+                        and hint_deps.status == MetadataStatus.KNOWN
+                        and isinstance(hint_deps.value, list)
+                    ):
+                        hint_ver_by_name = {
+                            d.name: d.version
+                            for d in hint_deps.value
+                            if isinstance(d, DependencyItem) and d.version is not None
+                        }
+                        if hint_ver_by_name:
+                            merged_deps = [
+                                DependencyItem(
+                                    name=d.name,
+                                    version=d.version if d.version is not None else hint_ver_by_name.get(d.name),
+                                )
+                                if isinstance(d, DependencyItem)
+                                else d
+                                for d in deps_dim.value
+                            ]
+                            deps_dim = DimensionValue(status=MetadataStatus.KNOWN, value=merged_deps)
+
                     if lang_dim.status != MetadataStatus.KNOWN:
                         hint_dep_names = set(dep_names)
                         if hint_deps.status == MetadataStatus.KNOWN and isinstance(hint_deps.value, list):
@@ -388,7 +411,8 @@ class CompatibilityExtractor:
             "deadlock", "circular import", "pool exhaustion", "process crash",
         )
         if any(k in lower_for_error for k in error_indicators) or re.search(
-            r"\bcaus(?:e|es|ing)\s+(?:a\s+)?bug\b"
+            r"\bcaus(?:e|es|ing)\s+(?:a\s+|an\s+|the\s+)?(?:[a-z0-9\-]+\s+)?(?:bugs?|errors?|exceptions?|crashes?)\b"
+            r"|\b(?:explain|why|diagnos\w*)\b(?:(?!\.\s)[^?])*\b(?:bug|bugs|errors?|failure|failures)\b"
             r"|\bexit\s+code\s+[1-9]\d*\b"
             r"|\bunhandled\s+(?:rejected\s+)?promise"
             r"|\bwhy\s+(?:does|do|is|did)\b[^.?]*\bcrash(?:es|ing)?\b",
@@ -413,15 +437,19 @@ class CompatibilityExtractor:
                 r"decorator)\b",
                 lower,
             )
-            or any(tok in text for tok in ("def ", "SELECT ", "import ", "const ", "```"))
+            or bool(re.search(r"\bSELECT\s+(?:\*|[a-zA-Z_][a-zA-Z0-9_.*,\s]{0,40})\s+FROM\b", text))
+            or any(tok in text for tok in ("def ", "import ", "const ", "```"))
         )
         conceptual_starts = (
             "what is ", "what are ", "explain ", "difference between ", "why does ",
             "why do ", "why is ", "why are ", "why should ", "why must ", "when should ",
             "when is ", "how does ", "in what way ",
             "pros and cons ", "time complexity ", "define ", "meaning of ", "describe ",
-            "summarize ", "compare ", "outline ", "list ", "provide ",
-            "return a json ", "return an xml ", "output ",
+            "summarize ", "compare ", "contrast ", "outline ", "list ", "provide ",
+            "return a json ", "return strict json ", "return json ",
+            "return an xml ", "return strict xml ", "return xml ",
+            "return a yaml ", "return strict yaml ", "return yaml ",
+            "return csv ", "output ",
             "what causes ", "what distinguishes ",
         )
         is_conceptual_how_do = bool(re.match(r"^how\s+do\s+(?!i\b|we\b|you\b)", lower))
@@ -485,7 +513,10 @@ class CompatibilityExtractor:
             matched.append("nestjs")
         if re.search(r"\bsvelte(?:kit)?\b", lower):
             matched.append("svelte")
-        if re.search(r"\bruby\s+on\s+rails\b|\brails\s+(?:app|controller|model|route|routes|migration|migrations|active\s*record)\b", lower):
+        if re.search(
+            r"\bruby\s+on\s+rails\b|\brails\s+(?:v?[0-9]+(?:\.[0-9]+)*|app|controller|model|route|routes|migration|migrations|active\s*record)\b",
+            lower,
+        ):
             matched.append("rails")
         if re.search(r"\blaravel\b", lower):
             matched.append("laravel")
@@ -532,7 +563,10 @@ class CompatibilityExtractor:
     def _extract_version_candidates(self, pattern: str, lower_text: str) -> List[str]:
         versions: List[str] = []
         for match in re.finditer(pattern, lower_text):
-            val = match.group(1).strip().lower()
+            raw_val = next((g for g in match.groups() if g is not None), None)
+            if not raw_val:
+                continue
+            val = raw_val.strip().lower()
             if val and val not in versions:
                 versions.append(val)
         return versions
@@ -656,13 +690,14 @@ class CompatibilityExtractor:
         lower = text.lower()
         matched: Set[str] = set()
 
-        # 1. Disambiguate Go (including "Go 1.21" / "Go 1.22")
+        # 1. Disambiguate Go (including "Go 1.21" / "Go 1.22" / "the Go idiom" / "in a Go map")
         if re.search(r"\bgolang\b", lower):
             matched.add("go")
         elif (
             re.search(
-                r"\b(?:in|using|with|for)\s+go\b"
-                r"|\bgo\s+(?:v?[0-9]+\.[0-9]+(?:\.[0-9]+)?|code|lang|language|slice|slices|routine|routines|channel|channels|struct|structs|func|function|functions|helper|helpers|method|methods|handler|handlers|service|server|client|worker|middleware|endpoint|interface|tool|binary|container|cli|compiler|test|package|module|program|runtime|loop)\b"
+                r"\b(?:in|using|with|for)\s+(?:a\s+)?go\b"
+                r"|\bthe\s+go\s+(?:way|idiom)\b"
+                r"|\bgo\s+(?:v?[0-9]+\.[0-9]+(?:\.[0-9]+)?|code|lang|language|slice|slices|map|maps|servemux|routine|routines|channel|channels|struct|structs|func|function|functions|helper|helpers|method|methods|handler|handlers|service|server|client|worker|middleware|endpoint|interface|tool|binary|container|cli|compiler|test|package|module|program|runtime|loop)\b"
                 r"|\bgoroutine",
                 lower,
             )
@@ -670,9 +705,9 @@ class CompatibilityExtractor:
         ):
             matched.add("go")
 
-        # 2. Disambiguate R language
+        # 2. Disambiguate R language (avoid receiver variable references like r.PathValue)
         if re.search(
-            r"\b(?:in|using|with)\s+r\b|\br\s+(?:language|lang|script|dataframe|data\.frame|package|packages|cran|stats)\b|\brstats\b|\bdata\.frame\s+in\s+r\b",
+            r"\b(?:in|using|with)\s+r\b(?!\.[a-zA-Z_])|\br\s+(?:language|lang|script|dataframe|data\.frame|package|packages|cran|stats)\b|\brstats\b|\bdata\.frame\s+in\s+r\b",
             lower,
         ):
             matched.add("r")
@@ -688,7 +723,11 @@ class CompatibilityExtractor:
         if re.search(r"\btypescript\b|\bts\b", lower):
             matched.add("typescript")
         if re.search(r"\bjavascript\b|(?<!\.)\bjs\b", lower) or (
-            re.search(r"\bnode(?:\.js)?\b|\bnodejs\b", lower) and "typescript" not in matched
+            re.search(
+                r"\b(?:node\.js|nodejs)\b|\b(?:in|using|with|on)\s+node\b|\bnode\s+(?:v?[0-9]+|runtime|server|script|process|event\s+loop)\b",
+                lower,
+            )
+            and "typescript" not in matched
         ):
             matched.add("javascript")
         if re.search(r"\brust\b", lower):
@@ -701,7 +740,7 @@ class CompatibilityExtractor:
             matched.add("java")
         if re.search(r"\b(?:sql|postgresql|postgres|mysql|sqlite)\b", lower):
             matched.add("sql")
-        if re.search(r"\b(?:bash|shell|zsh)\b", lower):
+        if re.search(r"\b(?:bash|zsh)\b|(?<!without\s)(?<!without\sa\s)\bshell\b(?!\s*=)", lower):
             matched.add("bash")
         if re.search(r"\bpowershell\b", lower):
             matched.add("powershell")
@@ -924,7 +963,12 @@ class CompatibilityExtractor:
 
     def _detect_runtime(self, text: str) -> DimensionValue:
         lower = text.lower()
-        has_node = bool(re.search(r"\b(?:node(?:\.js)?|nodejs)\b", lower))
+        has_node = bool(
+            re.search(
+                r"\b(?:node\.js|nodejs)\b|\b(?:in|using|with|on)\s+node\b|\bnode\s+(?:v?[0-9]+|runtime|server|script|process|event\s+loop)\b",
+                lower,
+            )
+        )
         has_bun = bool(re.search(r"\bbun\b", lower))
         has_deno = bool(re.search(r"\bdeno\b", lower))
         has_cpython = bool(re.search(r"\bcpython\b", lower))
@@ -980,8 +1024,9 @@ class CompatibilityExtractor:
         has_async = bool(
             re.search(r"\b(?:async|asynchronous(?:ly)?|asyncio|asyncpg|await|coroutine|non[\s\-]blocking|aiohttp|async\s+def)\b", lower)
         )
+        sync_lower = re.sub(r"\bhead[\s\-]of[\s\-]line\s+blocking\b", " ", lower)
         has_sync = bool(
-            re.search(r"(?<!non[\s\-])\b(?:sync|synchronous(?:ly)?|blocking)\b|\brequests\.get\b", lower)
+            re.search(r"(?<!::)(?<!non[\s\-])\b(?:sync|synchronous(?:ly)?|blocking)\b(?!::)|\brequests\.get\b", sync_lower)
         )
         if has_async and has_sync:
             return DimensionValue(status=MetadataStatus.UNKNOWN, value=None)

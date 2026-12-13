@@ -1,0 +1,98 @@
+{
+  "dataset_name": "IntelliCache Stage 4.1.1 Expanded Semantic Hit-Rate & Confidence Calibration Dataset",
+  "dataset_version": "stage4.1.1-v1.0.0",
+  "dataset_file": "stage4_1_1_retrieval_eval.json",
+  "dataset_file_sha256": "84c3d9455f2060b237eac78941e0ddcb021a31cf9fb74e5ed6f83be2183babe0",
+  "canonical_scenarios_sha256": "63243fb08351a0911730ab500ee1e5d3f51e01866355ba9076ee6b9f360b7355",
+  "calibration_split_sha256": "6e6d3c91a4d71972253e6a50e1091b9599460ef1e2a0efa069372d8d8780f4c4",
+  "locked_test_split_sha256": "b632d318092275ba38853230d84e523ca64786fe7616768ae22e937c6e3ed512",
+  "required_categories": [
+    "exact_paraphrase_positive",
+    "code_generation_positive",
+    "debugging_explanation_positive",
+    "conceptual_explanation_positive",
+    "implementation_guidance_positive",
+    "algorithm_implementation_positive",
+    "output_format_constrained_positive",
+    "version_pinned_positive",
+    "same_language_different_phrasing",
+    "multi_turn_context_independent",
+    "multi_turn_context_dependent",
+    "different_language_negative",
+    "different_framework_or_library_version_negative",
+    "different_output_format_negative",
+    "different_constraint_or_system_prompt_negative",
+    "incompatible_context_negative",
+    "cross_tenant_or_cross_principal_negative",
+    "sensitive_or_context_uncertain_bypass"
+  ],
+  "validation_summary": {
+    "total_scenarios": 616,
+    "split_summary": {
+      "calibration": {
+        "total": 180,
+        "positive": 66,
+        "negative": 102,
+        "bypass": 12
+      },
+      "locked_test": {
+        "total": 436,
+        "positive": 110,
+        "negative": 306,
+        "bypass": 20
+      }
+    },
+    "category_counts": {
+      "calibration": {
+        "exact_paraphrase_positive": 6,
+        "code_generation_positive": 6,
+        "debugging_explanation_positive": 6,
+        "conceptual_explanation_positive": 6,
+        "implementation_guidance_positive": 6,
+        "algorithm_implementation_positive": 6,
+        "output_format_constrained_positive": 6,
+        "version_pinned_positive": 6,
+        "same_language_different_phrasing": 6,
+        "multi_turn_context_independent": 6,
+        "multi_turn_context_dependent": 6,
+        "different_language_negative": 17,
+        "different_framework_or_library_version_negative": 17,
+        "different_output_format_negative": 17,
+        "different_constraint_or_system_prompt_negative": 17,
+        "incompatible_context_negative": 17,
+        "cross_tenant_or_cross_principal_negative": 17,
+        "sensitive_or_context_uncertain_bypass": 12
+      },
+      "locked_test": {
+        "exact_paraphrase_positive": 10,
+        "code_generation_positive": 10,
+        "debugging_explanation_positive": 10,
+        "conceptual_explanation_positive": 10,
+        "implementation_guidance_positive": 10,
+        "algorithm_implementation_positive": 10,
+        "output_format_constrained_positive": 10,
+        "version_pinned_positive": 10,
+        "same_language_different_phrasing": 10,
+        "multi_turn_context_independent": 10,
+        "multi_turn_context_dependent": 10,
+        "different_language_negative": 51,
+        "different_framework_or_library_version_negative": 51,
+        "different_output_format_negative": 51,
+        "different_constraint_or_system_prompt_negative": 51,
+        "incompatible_context_negative": 51,
+        "cross_tenant_or_cross_principal_negative": 51,
+        "sensitive_or_context_uncertain_bypass": 20
+      }
+    },
+    "leakage_checks": {
+      "intent_group_overlap_count": 0,
+      "intent_family_overlap_count": 0,
+      "source_id_overlap_count": 0,
+      "prompt_text_overlap_count": 0,
+      "response_text_overlap_count": 0,
+      "stage4_1_historical_prompt_overlap_count": 0,
+      "passed": true
+    }
+  },
+  "generated_at": "2026-12-13T18:50:34.730895+00:00"
+}
