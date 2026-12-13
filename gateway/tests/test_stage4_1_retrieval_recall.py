@@ -64,6 +64,7 @@ from evaluation.dataset_generator_stage4_1 import (  # noqa: E402
     REQUIRED_CATEGORIES,
     validate_dataset_integrity,
 )
+from scripts.evaluate_stage4_1_retrieval import _classify_positive_miss  # noqa: E402
 
 DATASET_PATH = GATEWAY_ROOT / "evaluation" / "datasets" / "stage4_1_retrieval_eval.json"
 MANIFEST_PATH = GATEWAY_ROOT / "evaluation" / "datasets" / "stage4_1_dataset_manifest.json"
@@ -297,6 +298,95 @@ class TestStage41OfflineRetrievalAndCompatibilityRegressions(unittest.TestCase):
         fp1 = derive_variant_exact_fingerprint(base_fp, {"system_prompt": "Concise stdlib only"})
         fp2 = derive_variant_exact_fingerprint(base_fp, {"system_prompt": "Verbose httpx tutorial"})
         self.assertNotEqual(fp1, fp2)
+
+    def test_stage4_1_1_target_aware_miss_attribution(self) -> None:
+        """WP4.1.1.A: target compatibility/admission state cannot be masked by pool neighbors."""
+        # 1. HO_DBG_01 / HO_PHR_02: target is INCOMPATIBLE while unrelated pool neighbor is COMPATIBLE < 0.92
+        masked_incompat = _classify_positive_miss(
+            diag={
+                "eligible": True,
+                "outcome": "below_threshold",
+                "candidates_compatible": 1,
+                "rejection_reason": "Similarity below threshold: 0.72 < 0.92.",
+                "candidate_decisions": [],
+            },
+            candidate_in_budget=True,
+            candidate_in_topk=True,
+            target_rank_exact_scan=1,
+            direct_cosine_sim=0.8728,
+            min_similarity=0.92,
+            raw_query_text="How to fix the late-binding closure exception/bug?",
+            seed_admission_info={"admitted": True, "reason_code": "ADMISSION_ADMITTED"},
+            target_compat_decision={"status": "INCOMPATIBLE", "reason_code": "INCOMPATIBLE_TASK_KIND", "dimension": "task_kind"},
+            target_in_compatible_pool=None,
+        )
+        self.assertEqual(masked_incompat, "compatibility_rejected")
+
+        # 2. HO_CODE_03 / HO_MTD_02: target is UNCERTAIN (UNKNOWN_VERSION) even with INCOMPATIBLE pool neighbors
+        uncertain_target = _classify_positive_miss(
+            diag={
+                "eligible": True,
+                "outcome": "compatibility_rejected",
+                "candidates_compatible": 0,
+                "candidate_decisions": [
+                    {"decision": {"status": "INCOMPATIBLE", "reason_code": "LANGUAGE_MISMATCH"}},
+                    {"decision": {"status": "UNCERTAIN", "reason_code": "UNKNOWN_VERSION"}},
+                ],
+            },
+            candidate_in_budget=True,
+            candidate_in_topk=True,
+            target_rank_exact_scan=1,
+            direct_cosine_sim=0.9126,
+            min_similarity=0.92,
+            raw_query_text="Show how to deserialize JSON into a Rust struct with serde.",
+            seed_admission_info={"admitted": True, "reason_code": "ADMISSION_ADMITTED"},
+            target_compat_decision={"status": "UNCERTAIN", "reason_code": "UNKNOWN_VERSION", "dimension": "dependencies"},
+            target_in_compatible_pool=None,
+        )
+        self.assertEqual(uncertain_target, "uncertain_compatibility_fail_closed")
+
+        # 3. HO_ALG_04: seed rejected at admission by Stage 3.12 quality policy -> quality rejection, not privacy
+        seed_quality_blocked = _classify_positive_miss(
+            diag={"eligible": True, "outcome": "below_threshold", "candidates_compatible": 1},
+            candidate_in_budget=False,
+            candidate_in_topk=False,
+            target_rank_exact_scan=None,
+            direct_cosine_sim=None,
+            min_similarity=0.92,
+            raw_query_text="How to implement BFS topological ordering in Python?",
+            seed_admission_info={"admitted": False, "reason_code": "ADMISSION_UNCERTAIN_QUALITY"},
+            target_compat_decision=None,
+        )
+        self.assertEqual(seed_quality_blocked, "quality_or_artifact_verification_rejected")
+
+        # 4. Admitted target excluded by scope/context prefilter remains privacy_scope_or_context_filter_exclusion
+        true_scope_excl = _classify_positive_miss(
+            diag={"eligible": True, "outcome": "empty_candidates", "candidates_compatible": 0},
+            candidate_in_budget=False,
+            candidate_in_topk=False,
+            target_rank_exact_scan=None,
+            direct_cosine_sim=None,
+            min_similarity=0.92,
+            raw_query_text="How do I tune HNSW ef_search?",
+            seed_admission_info={"admitted": True, "reason_code": "ADMISSION_ADMITTED"},
+            target_compat_decision=None,
+        )
+        self.assertEqual(true_scope_excl, "privacy_scope_or_context_filter_exclusion")
+
+        # 5. Pure compatible below-threshold target
+        below_thresh = _classify_positive_miss(
+            diag={"eligible": True, "outcome": "below_threshold", "candidates_compatible": 1},
+            candidate_in_budget=True,
+            candidate_in_topk=True,
+            target_rank_exact_scan=1,
+            direct_cosine_sim=0.9174,
+            min_similarity=0.92,
+            raw_query_text="Show method-based HTTP route patterns in Go 1.22.",
+            seed_admission_info={"admitted": True, "reason_code": "ADMISSION_ADMITTED"},
+            target_compat_decision={"status": "COMPATIBLE", "reason_code": "COMPATIBLE", "dimension": None},
+            target_in_compatible_pool=True,
+        )
+        self.assertEqual(below_thresh, "embedding_similarity_below_threshold")
 
 
 class TestStage41EmbeddingAndVectorSpaceIsolation(unittest.IsolatedAsyncioTestCase):

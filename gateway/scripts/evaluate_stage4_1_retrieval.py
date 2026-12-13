@@ -265,19 +265,35 @@ def _classify_positive_miss(
     direct_cosine_sim: Optional[float],
     min_similarity: float,
     raw_query_text: str,
+    seed_admission_info: Optional[Dict[str, Any]] = None,
+    target_compat_decision: Optional[Dict[str, Any]] = None,
+    target_in_compatible_pool: Optional[bool] = None,
 ) -> str:
+    """
+    Classifies a held-out positive miss using the expected target candidate's
+    actual lifecycle state (seed admission -> eligibility -> retrieval ->
+    target compatibility -> threshold/ambiguity/quality), preventing unrelated
+    candidates in the shared retrieval pool from masking the target's outcome.
+    """
     diag = diag or {}
     if diag.get("eligible") is False:
         return "eligibility_rejected"
 
-    reason_code = str(diag.get("reason_code") or "")
-    outcome = str(diag.get("outcome") or "")
-    rejection = str(diag.get("rejection_reason") or "").lower()
-
     if raw_query_text != raw_query_text.strip() and not candidate_in_budget:
         return "query_normalization_or_preprocessing_mismatch"
 
-    # Candidate found in exact brute-force / permitted scope but absent from HNSW search
+    # Distinguish seed-admission rejection from retrieval/privacy exclusions
+    if seed_admission_info is not None and not seed_admission_info.get("admitted", True):
+        adm_code = str(seed_admission_info.get("reason_code") or "")
+        if "QUALITY" in adm_code or "VERIFICATION" in adm_code or "ARTIFACT" in adm_code:
+            return "quality_or_artifact_verification_rejected"
+        if adm_code == "ADMISSION_REJECTED_INELIGIBLE":
+            return "eligibility_rejected"
+        if "PRIVACY" in adm_code or "VISIBILITY" in adm_code or "PRINCIPAL" in adm_code or "CONTEXT" in adm_code:
+            return "privacy_scope_or_context_filter_exclusion"
+        return "quality_or_artifact_verification_rejected"
+
+    # Candidate admitted, eligible probe, but absent from HNSW retrieval budget
     if not candidate_in_budget:
         if target_rank_exact_scan is not None and target_rank_exact_scan <= 25:
             return "hnsw_approximate_miss"
@@ -285,6 +301,42 @@ def _classify_positive_miss(
             return "ranking_or_retrieval_budget_truncation"
         return "privacy_scope_or_context_filter_exclusion"
 
+    reason_code = str(diag.get("reason_code") or "")
+    outcome = str(diag.get("outcome") or "")
+    rejection = str(diag.get("rejection_reason") or "").lower()
+
+    # Evaluate the expected target candidate's own deterministic compatibility decision first
+    if target_compat_decision is not None:
+        t_status = str(target_compat_decision.get("status") or "")
+        t_code = str(target_compat_decision.get("reason_code") or "")
+        t_dim = str(target_compat_decision.get("dimension") or "")
+        if t_status != CompatibilityStatus.COMPATIBLE.value:
+            if (
+                "QUALITY" in t_code
+                or "ARTIFACT" in t_code
+                or t_dim in ("response_quality", "artifact_verification")
+            ):
+                return "quality_or_artifact_verification_rejected"
+            if t_status == CompatibilityStatus.UNCERTAIN.value:
+                return "uncertain_compatibility_fail_closed"
+            return "compatibility_rejected"
+
+        # Target itself is COMPATIBLE
+        if target_in_compatible_pool is False or (
+            not candidate_in_topk and int(diag.get("candidates_compatible") or 0) >= 5
+        ):
+            return "ranking_or_retrieval_budget_truncation"
+        if direct_cosine_sim is not None and direct_cosine_sim < min_similarity:
+            return "embedding_similarity_below_threshold"
+        if reason_code == "AMBIGUOUS_CANDIDATES" or outcome == "ambiguous":
+            return "ambiguity_margin_rejection"
+        if "quality" in rejection or "artifact" in rejection:
+            return "quality_or_artifact_verification_rejected"
+        if outcome == "below_threshold" or "below threshold" in rejection:
+            return "embedding_similarity_below_threshold"
+        return "quality_or_artifact_verification_rejected"
+
+    # Fallback when target_compat_decision is unavailable (e.g., direct unit-test invocation)
     if candidate_in_budget and not candidate_in_topk and int(diag.get("candidates_compatible") or 0) >= 5:
         return "ranking_or_retrieval_budget_truncation"
 
@@ -301,7 +353,6 @@ def _classify_positive_miss(
     ]
     compat_count = int(diag.get("candidates_compatible") or 0)
     if compat_count == 0 and best_non_compat:
-        # Check if any candidate had UNCERTAIN vs INCOMPATIBLE
         statuses = {(d.get("decision") or {}).get("status") for d in best_non_compat}
         if CompatibilityStatus.UNCERTAIN.value in statuses and CompatibilityStatus.INCOMPATIBLE.value not in statuses:
             return "uncertain_compatibility_fail_closed"
@@ -405,8 +456,9 @@ async def evaluate_split(
     )
     seed_provider = SeededDeterministicProvider(seed_response_map)
 
-    # Track target_fp -> set of scenario candidate ids + embed seed texts cleanly
+    # Track target_fp -> set of scenario candidate ids + seed admission status
     cand_fp_by_id: Dict[str, Tuple[str, str]] = {}
+    seed_admission_by_id: Dict[str, Dict[str, Any]] = {}
     seed_admitted_count = 0
     seed_failures: List[Dict[str, Any]] = []
     # Also populate symmetric InMemoryVectorStore to check backend parity & exact ranks
@@ -426,8 +478,15 @@ async def evaluate_split(
             ctx_eval = analyze_request_context(req)
             scope = resolve_context_cache_scope(req, ctx_eval, fp)
             storage_fp = scope.exact_storage_key or fp
-            cand_fp_by_id[se["candidate_id"]] = (se["namespace"], storage_fp)
-            if adm and adm.status == AdmissionStatus.ADMIT:
+            admitted = bool(adm and adm.status == AdmissionStatus.ADMIT)
+            seed_admission_by_id[se["candidate_id"]] = {
+                "admitted": admitted,
+                "status": adm.status.value if adm else "UNKNOWN",
+                "reason_code": adm.reason_code.value if adm else "unknown",
+                "message": adm.message if adm else "no admission decision",
+            }
+            if admitted:
+                cand_fp_by_id[se["candidate_id"]] = (se["namespace"], storage_fp)
                 seed_admitted_count += 1
                 # Mirror admitted vector into InMemoryVectorStore for exact brute-force rank comparison
                 stored_rec = await seed_vs.get_by_fingerprint(
@@ -625,6 +684,39 @@ async def evaluate_split(
                 compat_all_uncertain += 1
 
         miss_class: Optional[str] = None
+        expected_cids = sc.get("expected_target_candidate_ids") or []
+        primary_cid = expected_cids[0] if expected_cids else None
+        primary_seed_adm = seed_admission_by_id.get(primary_cid) if primary_cid else None
+        target_compat_dict: Optional[Dict[str, Any]] = None
+        target_in_compat_pool: Optional[bool] = None
+
+        matched_target_cands = [
+            c for c in pipe_cands if (c.cache_namespace, c.fingerprint) in target_pairs
+        ]
+        if matched_target_cands:
+            req_meta_for_target = latest_diag.get("metadata")
+            target_decisions = [
+                (c, seed_policy.validate_candidate(c, probe_req, request_metadata=req_meta_for_target))
+                for c in matched_target_cands
+            ]
+            # Prefer a COMPATIBLE match if multiple targets exist, otherwise the top-ranked target's decision
+            chosen_cand, chosen_dec = next(
+                ((c, d) for c, d in target_decisions if d.is_compatible),
+                target_decisions[0],
+            )
+            target_compat_dict = chosen_dec.to_dict()
+            if chosen_dec.is_compatible:
+                # Replicate SemanticCachePolicy.evaluate_candidates top_k slicing after compat filter
+                compat_in_pipe = [
+                    c for c in pipe_cands
+                    if seed_policy.validate_candidate(c, probe_req, request_metadata=req_meta_for_target).is_compatible
+                ]
+                compat_in_pipe.sort(key=lambda c: c.similarity, reverse=True)
+                compat_pool = compat_in_pipe[: max(1, top_k)]
+                target_in_compat_pool = any(
+                    (c.cache_namespace, c.fingerprint) == (chosen_cand.cache_namespace, chosen_cand.fingerprint)
+                    for c in compat_pool
+                )
 
         if sc["query_label"] == "positive":
             pos_total += 1
@@ -647,25 +739,10 @@ async def evaluate_split(
                     pipeline_ret_hits += 1
                     # Did target candidate pass compatibility validation cleanly?
                     compat_pos_eval_den += 1
-                    target_prefixes = {fp[:12] for _, fp in target_pairs}
-                    winning_cand = latest_diag.get("winning_candidate")
-                    cand_decisions = latest_diag.get("candidate_decisions") or []
-                    if cand_decisions:
-                        target_accepted = any(
-                            (d.get("fingerprint_prefix") in target_prefixes)
-                            and ((d.get("decision") or {}).get("status") == CompatibilityStatus.COMPATIBLE.value)
-                            for d in cand_decisions
-                        )
-                    elif winning_cand is not None and (winning_cand.cache_namespace, winning_cand.fingerprint) in target_pairs:
-                        target_accepted = True
-                    else:
-                        matched_target_cands = [
-                            c for c in pipe_cands if (c.cache_namespace, c.fingerprint) in target_pairs
-                        ]
-                        target_accepted = any(
-                            seed_policy.validate_candidate(c, probe_req).is_compatible
-                            for c in matched_target_cands
-                        )
+                    target_accepted = bool(
+                        target_compat_dict is not None
+                        and target_compat_dict.get("status") == CompatibilityStatus.COMPATIBLE.value
+                    )
                     if target_accepted:
                         compat_pos_accepted += 1
 
@@ -681,6 +758,9 @@ async def evaluate_split(
                     direct_cosine_sim=direct_target_sim,
                     min_similarity=min_similarity,
                     raw_query_text=probe_req.messages[-1].content if probe_req.messages else "",
+                    seed_admission_info=primary_seed_adm,
+                    target_compat_decision=target_compat_dict,
+                    target_in_compatible_pool=target_in_compat_pool,
                 )
                 miss_taxonomy_counts[miss_class] = miss_taxonomy_counts.get(miss_class, 0) + 1
         else:
@@ -698,16 +778,29 @@ async def evaluate_split(
         scenario_records.append(
             {
                 "scenario_id": sc["scenario_id"],
+                "intent_group_id": sc.get("intent_group_id"),
                 "category": cat,
                 "query_label": sc["query_label"],
+                "expected_target_candidate_ids": expected_cids,
+                "seed_admission_status": primary_seed_adm["status"] if primary_seed_adm else None,
+                "seed_admission_reason_code": primary_seed_adm["reason_code"] if primary_seed_adm else None,
                 "eligible": latest_diag.get("eligible"),
                 "eligibility_reason": latest_diag.get("reason"),
+                "context_class": ctx_eval.context_class.value,
+                "privacy_scope": {
+                    "namespace": probe_req.namespace,
+                    "visibility": scope.effective_visibility,
+                    "principal_id": scope.effective_owner,
+                },
                 "raw_rank_pg": raw_rank_pg,
                 "raw_rank_mem": raw_rank_mem,
                 "direct_target_sim": direct_target_sim,
                 "raw_top_sim": raw_top_sim,
                 "pipeline_candidates_retrieved": len(pipe_cands),
                 "pipeline_candidates_compatible": latest_diag.get("candidates_compatible"),
+                "target_compatibility_status": target_compat_dict.get("status") if target_compat_dict else None,
+                "target_compatibility_reason_code": target_compat_dict.get("reason_code") if target_compat_dict else None,
+                "target_compatibility_dimension": target_compat_dict.get("dimension") if target_compat_dict else None,
                 "served_semantic_hit": served_hit,
                 "any_cache_hit": any_cache_hit,
                 "rejection_reason": latest_diag.get("rejection_reason"),
