@@ -115,11 +115,12 @@ jobs:
         working-directory: gateway
         run: python -m unittest discover tests
 
-      - name: Verify Stage 3.1.1 semantic cache evaluation dataset integrity and zero-FP gate
+      - name: Verify Stage 3.1.1 & Stage 4.1.2 semantic cache evaluation dataset integrity and safety closures
         working-directory: gateway
         run: |
           python scripts/evaluate_semantic_cache.py --dataset evaluation/dataset_stage3_1_1.json --split development --provider mock --fail-on-fp
           python scripts/evaluate_semantic_cache.py --dataset evaluation/dataset_stage3_1_1.json --split test --provider mock --fail-on-fp
+          python -m unittest -v tests.test_stage4_1_2_streaming_closure tests.test_stage4_1_2_compatibility_closure tests.test_stage4_1_2_dataset_integrity
 
   gateway-postgres-integration:
     name: Gateway PostgreSQL & pgvector Integration Tests
