@@ -1,0 +1,75 @@
+{
+  "config_version": "stage4.1.2-frozen-v1.0.0",
+  "frozen_at": "2026-12-16T00:12:00+05:30",
+  "dataset_version": "stage4.1.2-v1.0.0",
+  "dataset_sha256": "4031ab35b83d55f47d046b113351b7a3c006613ab66bec2e52978be1e8b3b0a2",
+  "calibration_split_sha256": "65f28a85fee48f25e2b20d2e7b43041a35e598b0714f5aebf420a98f3e6447a1",
+  "locked_test_split_sha256": "970be6c1d804b6506fbf36dd88698bd9b8abc18ce0748be185ebb0c57ebed379",
+  "calibration_decision": {
+    "production_defaults_preserved": true,
+    "selected_validation_mode": "deterministic_only_v4",
+    "cross_encoder_adopted": false,
+    "cross_encoder_rejection_rationale": "On calibration (n=164), deterministic v4 alone achieved 0/100 hard-negative FP, 0/16 ambiguous FP, and 29/40 (72.50%) hit recall at p95=11.35ms. Adding Xenova/ms-marco-MiniLM-L-6-v2 (-2.0/0.0/+2.0) reduced recall to 42.5-60.0% while increasing p95 lookup latency 3x (31.4-35.5ms).",
+    "hybrid_rrf_adopted": false,
+    "hybrid_rrf_rejection_rationale": "On calibration (n=164), hybrid RRF matched dense HNSW recall (23/40 at 0.88) while adding +2.0ms p50 and +3.0ms p95 overhead."
+  },
+  "locked_runs": [
+    {
+      "label": "bge_small_384_dense_0.92_control",
+      "model": "BAAI/bge-small-en-v1.5",
+      "dimensions": 384,
+      "min_similarity": 0.92,
+      "min_margin": 0.03,
+      "retrieval_mode": "dense"
+    },
+    {
+      "label": "bge_small_384_dense_0.86_calibrated",
+      "model": "BAAI/bge-small-en-v1.5",
+      "dimensions": 384,
+      "min_similarity": 0.86,
+      "min_margin": 0.03,
+      "retrieval_mode": "dense"
+    },
+    {
+      "label": "jina_code_768_dense_0.75",
+      "model": "jinaai/jina-embeddings-v2-base-code",
+      "dimensions": 768,
+      "min_similarity": 0.75,
+      "min_margin": 0.03,
+      "retrieval_mode": "dense"
+    },
+    {
+      "label": "experimental_bge_small_384_ce_veto_neg2",
+      "model": "BAAI/bge-small-en-v1.5",
+      "dimensions": 384,
+      "min_similarity": 0.86,
+      "min_margin": 0.03,
+      "retrieval_mode": "dense",
+      "cross_encoder_model": "Xenova/ms-marco-MiniLM-L-6-v2",
+      "cross_encoder_min_score": -2.0
+    }
+  ],
+  "stage4_1_1_comparison_runs": [
+    {
+      "label": "s411_bge_small_384_threshold_0.92",
+      "model": "BAAI/bge-small-en-v1.5",
+      "dimensions": 384,
+      "min_similarity": 0.92,
+      "min_margin": 0.03
+    },
+    {
+      "label": "s411_bge_small_384_threshold_0.86",
+      "model": "BAAI/bge-small-en-v1.5",
+      "dimensions": 384,
+      "min_similarity": 0.86,
+      "min_margin": 0.03
+    },
+    {
+      "label": "s411_jina_code_768_threshold_0.75",
+      "model": "jinaai/jina-embeddings-v2-base-code",
+      "dimensions": 768,
+      "min_similarity": 0.75,
+      "min_margin": 0.03
+    }
+  ]
+}

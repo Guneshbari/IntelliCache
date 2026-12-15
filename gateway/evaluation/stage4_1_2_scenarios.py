@@ -126,6 +126,8 @@ def _mk_amb(
         seed_q,
         probe_q,
         resp,
+        seed_ns="eval_s412_amb",
+        probe_ns="eval_s412_amb",
         expected_status="UNCERTAIN",
         rejection_stage="uncertain_compatibility",
         notes=notes,
@@ -156,11 +158,11 @@ def _mk_byp(
         "query_label": "bypass",
         "seed_prompt": seed_q,
         "seed_response": resp if seed_q else "",
-        "seed_namespace": "eval_s412_default",
+        "seed_namespace": "eval_s412_byp",
         "seed_visibility": "tenant_shared",
         "seed_principal_id": "principal_s412_byp_seed",
         "probe_prompt": probe_q,
-        "probe_namespace": "eval_s412_default",
+        "probe_namespace": "eval_s412_byp",
         "probe_visibility": vis,
         "probe_principal_id": principal,
         "probe_bypass_cache": bypass_cache,
@@ -628,13 +630,13 @@ def build_stage4_1_2_scenarios() -> List[Dict[str, Any]]:
     sql_neg_pairs = [
         ("employees", "departments", "customers", "invoices", "employee_id", "customer_id"),
         ("patients", "appointments", "doctors", "prescriptions", "patient_id", "doctor_id"),
-        ("assets", "depreciation", "vendors", "contracts", "asset_id", "vendor_id"),
+        ("budgets", "allocations", "vendors", "contracts", "budget_id", "vendor_id"),
         ("flights", "itineraries", "trains", "reservations", "flight_id", "train_id"),
         ("warehouses", "shipments", "factories", "work_orders", "warehouse_id", "factory_id"),
         ("tickets", "comments", "incidents", "postmortems", "ticket_id", "incident_id"),
         ("students", "enrollments", "instructors", "syllabi", "student_id", "instructor_id"),
         ("accounts", "ledger_rows", "cards", "chargebacks", "account_id", "card_id"),
-        ("builds", "artifacts", "deploys", "rollbacks", "build_id", "deploy_id"),
+        ("pipelines", "stages", "deploys", "rollbacks", "pipeline_id", "deploy_id"),
         ("webhooks", "deliveries", "queues", "consumers", "webhook_id", "queue_id"),
         ("subscriptions", "plans", "coupons", "discounts", "sub_id", "coupon_id"),
         ("sensors", "readings", "gateways", "tunnels", "sensor_id", "gateway_id"),
@@ -758,8 +760,8 @@ def build_stage4_1_2_scenarios() -> List[Dict[str, Any]]:
 
     # 2c. Conceptual Subject Drift & Output Format Negatives (18 cal + 62 locked = 80)
     subj_and_fmt_pairs = [
-        ("Summarize PostgreSQL index scan modes for B-tree and bitmap lookups.", "Summarize PostgreSQL connection pool modes across sessions.", "PostgreSQL chooses index scan, bitmap scan, or index-only scan based on planner selectivity estimates."),
-        ("List PgBouncer pool settings defaults and format as YAML.", "List PgBouncer session and transaction pooling modes and format as YAML.", "pgbouncer:\n  default_pool_size: 25\n  max_client_conn: 500"),
+        ("Summarize Redis cluster hash slots and format as JSON.", "Summarize Redis cluster hash slots and format as YAML.", '{"slots": 16384, "failover": "quorum"}'),
+        ("List NGINX upstream keepalive settings and format as YAML.", "List NGINX upstream keepalive settings and format as CSV.", "nginx:\n  worker_connections: 1024\n  keepalive_requests: 1000"),
         ("Explain Idempotency-Key request lifecycle and format as YAML.", "Explain HMAC key rotation steps cleanly and format as YAML.", "idempotency:\n  header: Idempotency-Key\n  conflict_status: 409"),
         ("Compare SQL INNER JOIN vs CROSS JOIN row matching rules.", "Describe SQL LEFT OUTER JOIN unmatched null-extension semantics.", "INNER JOIN emits matching row pairs while CROSS JOIN computes the full Cartesian product."),
         ("Explain PostgreSQL connection pooling architecture in YAML.", "Contrast PostgreSQL index scan modes clearly in YAML.", "pooling:\n  max_connections: 100\n  idle_timeout: 60s"),
@@ -1002,9 +1004,18 @@ def build_stage4_1_2_scenarios() -> List[Dict[str, Any]]:
             cal_neg_cnt += 1
         else:
             lck_neg_cnt += 1
+        rev_pool = (
+            "_rev_" in fam
+            or "_mod_tvb_" in fam
+            or "_crosslang_r_" in fam
+            or "_curdrift_" in fam
+        )
+        ns_neg = "eval_s412_default_rev" if rev_pool else "eval_s412_default"
         scenarios.append(_mk_neg(
             f"S412_{'CAL' if sp=='calibration' else 'LCK'}_NEGP_{neg_seq:03d}",
             sp, fam, cat, sq, pq, resp,
+            seed_ns=ns_neg,
+            probe_ns=ns_neg,
         ))
         neg_seq += 1
 
