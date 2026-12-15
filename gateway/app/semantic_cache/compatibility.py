@@ -56,7 +56,7 @@ _NON_LIBRARY_TOKENS = frozenset({
     "elixir", "scala", "dart", "haskell", "clojure", "erlang", "perl", "lua", "zig",
     "ocaml", "julia", "solidity", "groovy", "html", "css",
     "react", "reactjs", "react.js", "vue", "vuejs", "vue.js", "angular", "angularjs",
-    "next.js", "nextjs", "fastapi", "flask", "django", "express", "expressjs", "express.js",
+    "next.js", "nextjs", "fastapi", "flask", "django", "express", "expressjs", "express.js", "fastify",
     "spring", "docker", "dockerfile", "kubernetes", "k8s", "nestjs", "nest.js", "svelte",
     "sveltekit", "rails", "laravel", "asp.net", "actix", "axum", "gin",
     "node", "nodejs", "node.js", "bun", "deno", "cpython", "pypy", "jvm", "wasm", "webassembly",
@@ -171,6 +171,7 @@ class CompatibilityExtractor:
         "angular",
         "next.js",
         "express",
+        "fastify",
         "nestjs",
         "svelte",
     })
@@ -468,7 +469,7 @@ class CompatibilityExtractor:
             "why do ", "why is ", "why are ", "why should ", "why must ", "when should ",
             "when is ", "how does ", "in what way ",
             "pros and cons ", "time complexity ", "define ", "meaning of ", "describe ",
-            "summarize ", "compare ", "contrast ", "outline ", "list ", "provide ",
+            "summarize ", "compare ", "contrast ", "distinguish ", "outline ", "list ", "provide ",
             "return a json ", "return strict json ", "return json ",
             "return an xml ", "return strict xml ", "return xml ",
             "return a yaml ", "return strict yaml ", "return yaml ",
@@ -530,6 +531,8 @@ class CompatibilityExtractor:
         if re.search(r"\bexpress(?:\.js|js)\b|\bexpress\s+(?:app|server|router|middleware|route|routes|endpoint|endpoints)\b|\b(?:in|using|with)\s+express\b", lower):
             if not re.search(r"\b(?:express\s+(?:intent|opinion|feeling|feelings|gratitude|train|bus|delivery))\b", lower):
                 matched.append("express")
+        if re.search(r"\bfastify\b", lower):
+            matched.append("fastify")
         if re.search(r"\bspring\s+(?:boot|framework|security|data|mvc|cloud|batch|context|bean|beans)\b|\b@spring\b", lower):
             matched.append("spring")
         if re.search(r"\bnest(?:\.?js)\b", lower):
@@ -1403,8 +1406,20 @@ class CompatibilityExtractor:
         if has_deser and not has_ser:
             items.append(ConstraintItem(key="serialization_direction", operator="equals", value="deserialize"))
 
-        has_sign = bool(re.search(r"\bsign(?:ing)?\s+(?:a\s+|an\s+|the\s+)?(?:jwt|payload|token|request|webhook|message)\b|\bgenerate\s+(?:a\s+)?(?:hmac|jwt)?\s*signature\b", lower))
-        has_verify_sig = bool(re.search(r"\bverif(?:y|ying|ication)\s+(?:a\s+|an\s+|the\s+|incoming\s+)?(?:jwt|hmac|webhook)?\s*signatures?\b|\bvalidate\s+(?:a\s+)?(?:jwt|hmac)\s+signature\b", lower))
+        has_sign = bool(
+            re.search(
+                r"\b(?:sign(?:ing)?|generate)\b[^.!?\n]*?\b(?:jwt|hmac(?:[\s\-]*sha\d*)?|webhook|payload|token|request)\b[^.!?\n]*?\bsignatures?\b"
+                r"|\bsign(?:ing)?\s+(?:a\s+|an\s+|the\s+|outgoing\s+|api\s+)?(?:jwt|payload|token|webhook)\b",
+                lower,
+            )
+        )
+        has_verify_sig = bool(
+            re.search(
+                r"\b(?:verif(?:y|ying|ication)|validate|check(?:ing)?)\b[^.!?\n]*?\bsignatures?\b"
+                r"|\bverif(?:y|ying|ication)\s+(?:a\s+|an\s+|the\s+|incoming\s+|api\s+)?(?:jwt|hmac)\b",
+                lower,
+            )
+        )
         if has_sign and not has_verify_sig:
             items.append(ConstraintItem(key="signature_operation", operator="equals", value="sign"))
         elif has_verify_sig and not has_sign:
@@ -1494,6 +1509,13 @@ class CompatibilityExtractor:
         "some", "any", "that", "this", "those", "these", "count", "sum", "avg", "min", "max",
         "upsert", "skip", "locked", "stalling", "stall", "conflict", "do", "nothing",
         "partitioned", "virtual", "temporary", "temp", "parent", "child", "existing", "main", "target", "referenced",
+        "matching", "pairing", "joined", "intended",
+    })
+    _SQL_ALIAS_STOPWORDS = frozenset({
+        "on", "using", "where", "group", "order", "having", "limit", "offset",
+        "set", "values", "join", "inner", "left", "right", "full", "cross", "natural",
+        "outer", "from", "into", "as", "and", "or", "union", "intersect", "except",
+        "returning", "select", "for", "with",
     })
 
     def _detect_domain_entities(self, text: str, language: Optional[str]) -> DimensionValue:
@@ -1546,7 +1568,7 @@ class CompatibilityExtractor:
                 tables.add(raw_tbl)
                 canon_tbl = raw_tbl
             alias = (m.group(2) or "").strip().lower()
-            if alias and alias not in self._GENERIC_SQL_NOUNS:
+            if alias and alias not in self._SQL_ALIAS_STOPWORDS:
                 alias_to_table[alias] = canon_tbl
 
         for m in re.finditer(r"\b([a-zA-Z_][a-zA-Z0-9_]{2,})\s+table\b", text, re.IGNORECASE):
@@ -1623,7 +1645,8 @@ class CompatibilityExtractor:
         )
         has_text = bool(
             re.search(
-                r"\b(?:text\s+streams?|plain\s+text|unicode\s+strings?|utf[\s\-]?8\s+strings?|string\s+(?:stream|streams|input|data|payload)|str\s+(?:input|buffer)|character\s+streams?)\b",
+                r"\b(?:text\s+streams?|plain\s+text|unicode\s+(?:text|strings?)|utf[\s\-]?8\s+(?:text|strings?)|"
+                r"text\s+(?:payload|data|input)|string\s+(?:stream|streams|input|data|payload)|str\s+(?:input|buffer)|character\s+streams?)\b",
                 lower,
             )
         )
@@ -1649,7 +1672,7 @@ class CompatibilityExtractor:
         ("pgbouncer_pool_modes", r"\bpgbouncer\b[^.!?\n]*\bpooling?\s+modes?\b|\bsession,\s*transaction,\s*(?:and\s+)?statement\s+pooling\b"),
         ("pgbouncer_pool_settings", r"\bpgbouncer\b[^.!?\n]*\b(?:pool\s+(?:settings?|config(?:uration)?)|default_pool_size|max_client_conn|reserve_pool|pool_size)\b"),
         ("db_index_scans", r"\b(?:index\s+scan\s+modes?|bitmap\s+(?:heap\s+)?scan|index[\s\-]only\s+scan)\b"),
-        ("db_connection_pooling", r"\b(?:connection\s+pool(?:ing)?(?:\s+modes?)?|(?:postgres(?:ql)?|db|database)\s+pool\s+(?:settings?|config(?:uration)?|modes?)|connection\s+reuse)\b"),
+        ("db_connection_pooling", r"\b(?:connection\s+pool(?:s|ing)?(?:\s+modes?)?|(?:postgres(?:ql)?|db|database)\s+pool\s+(?:settings?|config(?:uration)?|modes?)|connection\s+reuse)\b"),
         ("hmac_key_rotation", r"\bhmac\b[^.!?\n]*\brotat(?:e|ion|ing)\b|\bdual[\s\-]key\b[^.!?\n]*\bhmac\b|\bhmac\s+(?:key|secret)\s+rotation\b"),
         ("idempotency_key_handling", r"\bidempotenc(?:y|e)[\s\-]key\b"),
         ("sql_join_semantics", r"\b(?:left|right|full|inner|cross|natural)\s+(?:outer\s+)?join\b|\bsql\s+joins?\b"),

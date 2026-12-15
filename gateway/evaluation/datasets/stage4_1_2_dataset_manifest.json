@@ -1,0 +1,67 @@
+{
+  "manifest_version": "stage4.1.2-manifest-v1.0.0",
+  "dataset_version": "stage4.1.2-v1.0.0",
+  "dataset_file": "gateway/evaluation/datasets/stage4_1_2_retrieval_eval.json",
+  "dataset_sha256": "812d30dfbe1e8b21317cd1cdf67c79fff3328148da2737a147b4546950129122",
+  "calibration_split_sha256": "aefe5c234d36e4363ea38078114fa83cb15eb4f9a71e5027ccbb5751178b6489",
+  "locked_test_split_sha256": "cadcfc67eb119b125e9a855faddb65e9aaae84006c7840e69c5d0061bc403194",
+  "generated_at": "2026-12-15T18:30:12.266601+00:00",
+  "generator": "gateway/evaluation/dataset_generator_stage4_1_2.py",
+  "historical_benchmarks": {
+    "stage4.1-v1.0.0_sha256": "4f1719cb1ecdba7825c55d55730b7935762ed1351ed57ff2772e98a4a0fdf9f4",
+    "stage4.1.1-v1.0.0_sha256": "e2a815fd8bbd3433b3e36578b457d5c1d42867f4cbbcc1331a41491541c90123"
+  },
+  "split_counts": {
+    "calibration": {
+      "total": 164,
+      "positive": 40,
+      "hard_negative": 100,
+      "ambiguous_uncertain": 16,
+      "bypass": 8,
+      "categories": {
+        "ambiguous_uncertain_fail_closed": 16,
+        "bypass_and_safety_gate": 8,
+        "conceptual_and_operation_positive": 20,
+        "conceptual_subject_and_format_drift_negative": 20,
+        "context_and_tenant_isolation_negative": 15,
+        "incidental_identifier_positive": 8,
+        "input_modality_negative": 16,
+        "language_framework_version_constraint_negative": 17,
+        "same_entity_operation_negative": 14,
+        "sql_entity_negative": 18,
+        "sql_entity_positive": 12
+      }
+    },
+    "locked_test": {
+      "total": 439,
+      "positive": 71,
+      "hard_negative": 320,
+      "ambiguous_uncertain": 32,
+      "bypass": 16,
+      "categories": {
+        "ambiguous_uncertain_fail_closed": 32,
+        "bypass_and_safety_gate": 16,
+        "conceptual_and_operation_positive": 35,
+        "conceptual_subject_and_format_drift_negative": 60,
+        "context_and_tenant_isolation_negative": 45,
+        "incidental_identifier_positive": 14,
+        "input_modality_negative": 44,
+        "language_framework_version_constraint_negative": 66,
+        "multi_turn_context_dependent_positive": 2,
+        "same_entity_operation_negative": 46,
+        "sql_entity_negative": 59,
+        "sql_entity_positive": 20
+      }
+    }
+  },
+  "leakage_checks": {
+    "intent_group_overlap_count": 0,
+    "intent_family_overlap_count": 0,
+    "source_id_overlap_count": 0,
+    "cross_split_prompt_overlap_count": 0,
+    "cross_split_response_overlap_count": 0,
+    "historical_stage4_1_prompt_overlap_count": 0,
+    "historical_stage4_1_1_prompt_overlap_count": 0
+  },
+  "provenance_notes": "All scenarios are newly authored synthetic evaluation tasks tailored for Stage 4.1.2 domain entity, operation subject, input modality, streaming, and fail-closed checks; all prior historical datasets remain byte-for-byte unchanged."
+}
