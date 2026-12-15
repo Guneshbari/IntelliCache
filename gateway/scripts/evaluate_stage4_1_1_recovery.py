@@ -645,7 +645,20 @@ async def run_single_configuration(
 
             latest_diag.clear()
             t0 = time.perf_counter()
-            res = await probe_core.execute_query(probe_req, probe_provider)
+            if probe_req.stream:
+                chunks = [c async for c in probe_core.execute_stream(probe_req, probe_provider)]
+                final_chunk = chunks[-1] if chunks else None
+                res = type(
+                    "_StreamEvalRes",
+                    (),
+                    {
+                        "cached": bool(getattr(final_chunk, "cached", False)),
+                        "cache_type": str(getattr(final_chunk, "cache_type", "none")),
+                        "text": "".join(getattr(c, "delta", "") for c in chunks),
+                    },
+                )()
+            else:
+                res = await probe_core.execute_query(probe_req, probe_provider)
             e2e_ms = (time.perf_counter() - t0) * 1000.0
             lat_e2e.append(e2e_ms)
 

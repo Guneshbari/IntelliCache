@@ -6,6 +6,7 @@ This module MUST NOT import FastAPI or any provider-specific SDK.
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import logging
 import time
@@ -159,6 +160,7 @@ class IntelliCacheCore:
         entry_owner: Optional[str],
         allow_shared: bool,
         stream: bool = False,
+        shared_fallback_key: Optional[str] = None,
         timeout_seconds: Optional[float] = None,
         collector: Optional[RuntimeMetricsCollector] = None,
         record_coordination_error: bool = False,
@@ -174,7 +176,7 @@ class IntelliCacheCore:
             )
             if cached_entry is None and req_vis == CACHE_VISIBILITY_PRIVATE and allow_shared:
                 cached_entry = await self.cache.get(
-                    fingerprint,
+                    shared_fallback_key or fingerprint,
                     namespace=namespace,
                     visibility=CACHE_VISIBILITY_TENANT_SHARED,
                     principal_id=None,
@@ -424,13 +426,23 @@ class IntelliCacheCore:
         cached_entry: CacheEntry,
         ns: str,
         collector: RuntimeMetricsCollector,
+        *,
+        expect_stream: bool = False,
     ) -> bool:
         """
-        Ensures exact-cache hits satisfy BOTH mandatory ResponseArtifactVerifier checks
-        (even during quality rollback) AND active Stage 3.12 quality policy checks.
+        Ensures exact-cache hits satisfy stream/non-stream protocol parity,
+        mandatory ResponseArtifactVerifier checks (even during quality rollback),
+        AND active Stage 3.12 quality policy checks.
         Entries lacking verified stamps or stamped `NOT_EVALUATED` undergo deterministic revalidation.
         """
         meta = getattr(cached_entry, "metadata", None)
+        entry_stream = meta.get("stream") if isinstance(meta, dict) else None
+        if expect_stream and entry_stream is not True:
+            logger.info("Streaming exact cache replay blocked for non-streaming entry in ns='%s'.", ns)
+            return False
+        if not expect_stream and entry_stream is True:
+            logger.info("Non-streaming exact cache replay blocked for streaming entry in ns='%s'.", ns)
+            return False
         response_txt = getattr(cached_entry, "response", "") or ""
         if contains_sensitive_material(response_txt):
             collector.record_admission_outcome(ns, AdmissionStatus.REJECT.value)
@@ -583,9 +595,13 @@ class IntelliCacheCore:
         cached_entry: CacheEntry,
         ns: str,
         collector: RuntimeMetricsCollector,
+        *,
+        expect_stream: bool = False,
     ) -> bool:
         """Backwards-compatible entry point for exact cache admission/quality validation."""
-        return self._validate_exact_entry_admission(request, cached_entry, ns, collector)
+        return self._validate_exact_entry_admission(
+            request, cached_entry, ns, collector, expect_stream=expect_stream
+        )
 
     def _assess_generated_response_admission(
         self,
@@ -1375,6 +1391,10 @@ class IntelliCacheCore:
         Executes a non-streaming query request using exact and semantic caching.
         Comprehensive cancellation lifecycle guarantees exactly-once cancellation recording.
         """
+        if request.stream:
+            raise ValueError(
+                "Streaming requests (stream=True) cannot be executed via execute_query(); use execute_stream()."
+            )
         start_time = time.perf_counter()
         collector = self._get_collector()
         ns = request.namespace or "default"
@@ -1411,6 +1431,10 @@ class IntelliCacheCore:
         7. If semantic miss: calls configured LLM provider.
         8. Writes exact-cache entry first, releases flight key early, then indexes vector record.
         """
+        if request.stream:
+            raise ValueError(
+                "Streaming requests (stream=True) cannot be executed via execute_query(); use execute_stream()."
+            )
         # Consistent model identity across fingerprint and generation
         base_fingerprint = generate_fingerprint(
             messages=request.messages,
@@ -1617,6 +1641,7 @@ class IntelliCacheCore:
                             owner_principal_id=entry_owner,
                             metadata={
                                 "cache_type": "exact",
+                                "stream": False,
                                 "artifact_verification": self._artifact_verification_stamp(fb_ver_res),
                                 "quality_assurance": fb_q_dec.to_metadata_stamp(),
                             },
@@ -1919,6 +1944,7 @@ class IntelliCacheCore:
                 owner_principal_id=entry_owner,
                 metadata={
                     "cache_type": "exact",
+                    "stream": False,
                     "artifact_verification": self._artifact_verification_stamp(ver_res),
                     "quality_assurance": quality_decision.to_metadata_stamp(),
                 },
@@ -2067,11 +2093,16 @@ class IntelliCacheCore:
         allow_shared = scope.allow_shared_reads
         can_use_exact_cache = bool(scope.can_cache_exact and scope.exact_storage_key)
         entry_owner = scope.effective_owner
-        exact_storage_key = scope.exact_storage_key
+        stream_exact_storage_key = (
+            hashlib.sha256(f"{scope.exact_storage_key}:stream".encode("utf-8")).hexdigest()
+            if scope.exact_storage_key
+            else None
+        )
+        stream_shared_fallback_key = hashlib.sha256(f"{fingerprint}:stream".encode("utf-8")).hexdigest()
 
         # 1. Cache Read for Streaming
         if self.cache_enabled and not request.bypass_cache:
-            if not can_use_exact_cache:
+            if not can_use_exact_cache or not stream_exact_storage_key:
                 self._record_exact_scope_rejection(collector, ns, request, scope)
                 collector.record_exact_lookup(ns, latency_ms=0.0)
                 collector.record_exact_miss(ns)
@@ -2079,17 +2110,20 @@ class IntelliCacheCore:
                 lookup_start = time.perf_counter()
                 cached_entry = await self._safe_exact_lookup(
                     fingerprint=fingerprint,
-                    exact_storage_key=exact_storage_key,
+                    exact_storage_key=stream_exact_storage_key,
                     namespace=ns,
                     req_vis=req_vis,
                     entry_owner=entry_owner,
                     allow_shared=allow_shared,
                     stream=True,
+                    shared_fallback_key=stream_shared_fallback_key,
                 )
                 lookup_latency_ms = (time.perf_counter() - lookup_start) * 1000.0
                 collector.record_exact_lookup(ns, latency_ms=lookup_latency_ms)
 
-                if cached_entry is not None and not self._validate_exact_entry_quality(request, cached_entry, ns, collector):
+                if cached_entry is not None and not self._validate_exact_entry_quality(
+                    request, cached_entry, ns, collector, expect_stream=True
+                ):
                     cached_entry = None
 
                 if cached_entry is not None:
@@ -2184,7 +2218,7 @@ class IntelliCacheCore:
                                 ns=ns,
                                 collector=collector,
                             )
-                            if stream_admit and stream_q_dec is not None:
+                            if stream_admit and stream_q_dec is not None and stream_exact_storage_key:
                                 entry = CacheEntry(
                                     response=full_text,
                                     model=chunk.model or request.model,
@@ -2195,13 +2229,14 @@ class IntelliCacheCore:
                                     owner_principal_id=entry_owner,
                                     metadata={
                                         "cache_type": "exact",
+                                        "stream": True,
                                         "artifact_verification": self._artifact_verification_stamp(stream_ver_res),
                                         "quality_assurance": stream_q_dec.to_metadata_stamp(),
                                     },
                                 )
                                 write_start = time.perf_counter()
                                 try:
-                                    await self.cache.set(exact_storage_key, entry, namespace=ns)
+                                    await self.cache.set(stream_exact_storage_key, entry, namespace=ns)
                                     write_latency_ms = (time.perf_counter() - write_start) * 1000.0
                                     collector.record_latency(ns, "exact_cache_write_latency_ms", write_latency_ms)
                                 except Exception as write_err:
