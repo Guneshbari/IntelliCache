@@ -266,6 +266,9 @@ class CompatibilityExtractor:
         out_constraints_dim = self._detect_output_constraints(clean_text, request_metadata=request_metadata)
         constraints_dim = self._detect_constraints(clean_text)
         freshness_dim = self._detect_freshness(clean_text)
+        domain_entities_dim = self._detect_domain_entities(clean_text, lang_val)
+        input_modality_dim = self._detect_input_modality(clean_text)
+        op_subject_dim = self._detect_operation_subject(clean_text)
 
         context_contract = None
         if context_assessment is not None:
@@ -352,6 +355,23 @@ class CompatibilityExtractor:
                         hint_fmt = self._detect_output_format(hint_text, request_metadata=None)
                         if hint_fmt.status == MetadataStatus.KNOWN:
                             fmt_dim = hint_fmt
+
+                    if domain_entities_dim.status in (MetadataStatus.NOT_APPLICABLE, MetadataStatus.UNKNOWN):
+                        hint_ent = self._detect_domain_entities(hint_text, lang_val)
+                        if hint_ent.status == MetadataStatus.KNOWN:
+                            domain_entities_dim = hint_ent
+                        elif domain_entities_dim.status == MetadataStatus.UNKNOWN:
+                            domain_entities_dim = DimensionValue(status=MetadataStatus.NOT_APPLICABLE, value=None)
+
+                    if input_modality_dim.status == MetadataStatus.NOT_APPLICABLE:
+                        hint_mod = self._detect_input_modality(hint_text)
+                        if hint_mod.status == MetadataStatus.KNOWN:
+                            input_modality_dim = hint_mod
+
+                    if op_subject_dim.status == MetadataStatus.NOT_APPLICABLE:
+                        hint_subj = self._detect_operation_subject(hint_text)
+                        if hint_subj.status == MetadataStatus.KNOWN:
+                            op_subject_dim = hint_subj
             else:
                 context_dep_dim = DimensionValue(status=MetadataStatus.UNKNOWN, value=None)
         else:
@@ -371,6 +391,9 @@ class CompatibilityExtractor:
             "constraints": constraints_dim,
             "freshness": freshness_dim,
             "context_dependency": context_dep_dim,
+            "domain_entities": domain_entities_dim,
+            "input_modality": input_modality_dim,
+            "operation_subject": op_subject_dim,
         }
 
         return SemanticCompatibilityMetadata(
@@ -738,7 +761,12 @@ class CompatibilityExtractor:
             matched.add("c#")
         if re.search(r"\bjava\b(?!\s*script)", lower):
             matched.add("java")
-        if re.search(r"\b(?:sql|postgresql|postgres|mysql|sqlite)\b", lower):
+        if re.search(
+            r"\b(?:sql|postgresql|postgres|mysql|sqlite)\b"
+            r"|\b(?:left|right|full|inner|cross|natural)\s+(?:outer\s+)?join\b"
+            r"|\bselect\b[^.!?\n]+\bfrom\b",
+            lower,
+        ):
             matched.add("sql")
         if re.search(r"\b(?:bash|zsh)\b|(?<!without\s)(?<!without\sa\s)\bshell\b(?!\s*=)", lower):
             matched.add("bash")
@@ -1339,6 +1367,49 @@ class CompatibilityExtractor:
         elif len(sort_algos) > 1:
             return DimensionValue(status=MetadataStatus.UNKNOWN, value=None)
 
+        # 10. Distinct SQL / data / crypto operations when unambiguously specified
+        # (kept narrow so generic paraphrases like "join X and Y" vs "show SQL LEFT JOIN" remain compatible)
+        sql_ops: List[str] = []
+        if re.search(r"\bselect\b[^.!?\n]+\bfrom\b", lower):
+            sql_ops.append("sql_select")
+        if re.search(r"\binsert\s+into\b", lower):
+            sql_ops.append("sql_insert")
+        if re.search(r"\bupdate\s+[a-zA-Z_][a-zA-Z0-9_]*\s+set\b", lower):
+            sql_ops.append("sql_update")
+        if re.search(r"\bdelete\s+from\b", lower):
+            sql_ops.append("sql_delete")
+        if re.search(r"\bcreate\s+table\b", lower):
+            sql_ops.append("sql_ddl_create")
+        if re.search(r"\balter\s+table\b", lower):
+            sql_ops.append("sql_ddl_alter")
+        if re.search(r"\bdrop\s+table\b", lower):
+            sql_ops.append("sql_ddl_drop")
+        if len(sql_ops) == 1:
+            items.append(ConstraintItem(key="sql_statement_op", operator="equals", value=sql_ops[0]))
+        elif len(sql_ops) > 1:
+            items.append(ConstraintItem(key="sql_statement_op", operator="equals", value="mixed"))
+
+        # Tag explicit deserialization direction cleanly so serialization paraphrases
+        # ("Serialize X as JSON" / "Return X as JSON") remain compatible with each other
+        # while strictly rejecting serialize <-> deserialize mismatches in both directions.
+        has_ser = bool(re.search(r"\b(?:serializ(?:e|ing|ation)|marshal(?:ing)?)\b", lower))
+        has_deser = bool(
+            re.search(
+                r"\b(?:deserializ(?:e|ing|ation)|unmarshal(?:ing)?)\b"
+                r"|\bparse\s+(?:json|yaml|xml|toml)\s+into\b",
+                lower,
+            )
+        )
+        if has_deser and not has_ser:
+            items.append(ConstraintItem(key="serialization_direction", operator="equals", value="deserialize"))
+
+        has_sign = bool(re.search(r"\bsign(?:ing)?\s+(?:a\s+|an\s+|the\s+)?(?:jwt|payload|token|request|webhook|message)\b|\bgenerate\s+(?:a\s+)?(?:hmac|jwt)?\s*signature\b", lower))
+        has_verify_sig = bool(re.search(r"\bverif(?:y|ying|ication)\s+(?:a\s+|an\s+|the\s+|incoming\s+)?(?:jwt|hmac|webhook)?\s*signatures?\b|\bvalidate\s+(?:a\s+)?(?:jwt|hmac)\s+signature\b", lower))
+        if has_sign and not has_verify_sig:
+            items.append(ConstraintItem(key="signature_operation", operator="equals", value="sign"))
+        elif has_verify_sig and not has_sign:
+            items.append(ConstraintItem(key="signature_operation", operator="equals", value="verify"))
+
         if items:
             return DimensionValue(status=MetadataStatus.KNOWN, value=items)
         return DimensionValue(status=MetadataStatus.NOT_APPLICABLE, value=None)
@@ -1405,6 +1476,207 @@ class CompatibilityExtractor:
         if not has_inline_detail and re.search(r"\b(?:fix|explain|debug|refactor|update)\s+(?:this|that|it)\b", lower):
             return DimensionValue(status=MetadataStatus.UNKNOWN, value=None)
 
+        return DimensionValue(status=MetadataStatus.NOT_APPLICABLE, value=None)
+
+    _GENERIC_SQL_NOUNS = frozenset({
+        "row", "rows", "record", "records", "table", "tables", "column", "columns",
+        "field", "fields", "schema", "schemas", "database", "databases", "db", "index",
+        "indexes", "indices", "view", "views", "join", "joins", "query", "queries",
+        "result", "results", "data", "value", "values", "null", "true", "false",
+        "and", "or", "not", "all", "distinct", "top", "first", "last", "both", "two",
+        "multiple", "left", "right", "inner", "outer", "full", "cross", "natural",
+        "self", "unmatched", "matched", "preserves", "preserve", "side", "using", "with", "on", "as", "by",
+        "where", "from", "into", "set", "select", "insert", "update", "delete",
+        "create", "drop", "alter", "group", "order", "having", "limit", "offset",
+        "union", "intersect", "except", "in", "exists", "between", "like", "ilike",
+        "is", "sql", "postgresql", "postgres", "mysql", "sqlite", "semantics",
+        "behavior", "intended", "same", "each", "other", "one", "a", "an", "the",
+        "some", "any", "that", "this", "those", "these", "count", "sum", "avg", "min", "max",
+        "upsert", "skip", "locked", "stalling", "stall", "conflict", "do", "nothing",
+        "partitioned", "virtual", "temporary", "temp", "parent", "child", "existing", "main", "target", "referenced",
+    })
+
+    def _detect_domain_entities(self, text: str, language: Optional[str]) -> DimensionValue:
+        if not text:
+            return DimensionValue(status=MetadataStatus.NOT_APPLICABLE, value=None)
+        lower = text.lower()
+        is_sql_ctx = (
+            language == "sql"
+            or bool(
+                re.search(
+                    r"\b(?:sql|postgresql|postgres|mysql|sqlite)\b"
+                    r"|\b(?:left|right|full|inner|cross|natural)\s+(?:outer\s+)?join\b"
+                    r"|\bselect\b[^.!?\n]+\bfrom\b"
+                    r"|\b(?:insert\s+into|update\s+\w+\s+set|delete\s+from|create\s+table)\b",
+                    lower,
+                )
+            )
+        )
+        if not is_sql_ctx:
+            return DimensionValue(status=MetadataStatus.NOT_APPLICABLE, value=None)
+
+        tables: Set[str] = set()
+        schemas: Set[str] = set()
+        columns: Set[str] = set()
+        alias_to_table: Dict[str, str] = {}
+
+        # 1. Explicit SQL statement clauses (independent passes so FROM and JOIN never shadow each other)
+        clause_pats = (
+            r"\b(?:select\b[^\n;?!]*?\bfrom|delete\s+from|update(?=\s+[a-zA-Z_]\w*\s+set)|insert\s+into|"
+            r"create\s+table(?:\s+if\s+not\s+exists)?|alter\s+table|drop\s+table(?:\s+if\s+exists)?|"
+            r"truncate(?:\s+table)?)\s+([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)?)"
+            r"(?:\s+(?:as\s+)?([a-zA-Z_][a-zA-Z0-9_]*))?\b",
+            r"\bjoin\s+([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)?)"
+            r"(?:\s+(?:as\s+)?([a-zA-Z_][a-zA-Z0-9_]*))?\s+(?:on|using)\b",
+        )
+        clause_matches = [m for pat_s in clause_pats for m in re.finditer(pat_s, text, re.IGNORECASE)]
+        for m in clause_matches:
+            raw_tbl = m.group(1).strip().lower()
+            if "." in raw_tbl:
+                sch, tbl = raw_tbl.split(".", 1)
+                if tbl not in self._GENERIC_SQL_NOUNS and sch not in self._GENERIC_SQL_NOUNS:
+                    schemas.add(sch)
+                    tables.add(f"{sch}.{tbl}")
+                    canon_tbl = f"{sch}.{tbl}"
+                else:
+                    continue
+            else:
+                if raw_tbl in self._GENERIC_SQL_NOUNS:
+                    continue
+                tables.add(raw_tbl)
+                canon_tbl = raw_tbl
+            alias = (m.group(2) or "").strip().lower()
+            if alias and alias not in self._GENERIC_SQL_NOUNS:
+                alias_to_table[alias] = canon_tbl
+
+        for m in re.finditer(r"\b([a-zA-Z_][a-zA-Z0-9_]{2,})\s+table\b", text, re.IGNORECASE):
+            cand_t = m.group(1).strip().lower()
+            if cand_t not in self._GENERIC_SQL_NOUNS:
+                tables.add(cand_t)
+
+        # 2. Natural-language SQL entity lists ("join employees and departments", "between customers and invoices")
+        nl_pair_pat = re.compile(
+            r"\b(?:join(?:ing)?|query(?:ing)?|between|across|tables?)\s+(?:the\s+)?(?:sql\s+|tables?\s+)?"
+            r"([a-zA-Z_][a-zA-Z0-9_]*)\s+(?:and|with|to)\s+([a-zA-Z_][a-zA-Z0-9_]*)\b",
+            re.IGNORECASE,
+        )
+        for m in nl_pair_pat.finditer(text):
+            t1, t2 = m.group(1).strip().lower(), m.group(2).strip().lower()
+            for t in (t1, t2):
+                if t not in self._GENERIC_SQL_NOUNS and len(t) >= 2:
+                    tables.add(t)
+
+        # 3. SELECT <cols> FROM ... column names (resolving table aliases when present)
+        sel_pat = re.compile(r"\bselect\s+(.+?)\s+from\b", re.IGNORECASE)
+        for m in sel_pat.finditer(text):
+            raw_cols = m.group(1).strip()
+            for part in raw_cols.split(","):
+                tok = part.strip()
+                if not tok or tok == "*":
+                    continue
+                # Strip optional "AS alias"
+                tok = re.split(r"\s+as\s+", tok, flags=re.IGNORECASE)[0].strip().lower()
+                # Ignore aggregate wrappers without direct column name
+                agg = re.match(r"^[a-zA-Z_]+\(([^)]+)\)$", tok)
+                if agg:
+                    tok = agg.group(1).strip()
+                if not tok or tok == "*":
+                    continue
+                if "." in tok:
+                    pfx, col = tok.split(".", 1)
+                    resolved_tbl = alias_to_table.get(pfx, pfx)
+                    if col and col != "*" and col not in self._GENERIC_SQL_NOUNS:
+                        # If there is a resolved table, attach canonical table prefix so aliases normalize identically
+                        columns.add(f"{resolved_tbl}.{col}")
+                elif re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", tok) and tok not in self._GENERIC_SQL_NOUNS:
+                    columns.add(tok)
+
+        # Ambiguous table references when NO concrete tables/columns could be identified
+        if not tables and not columns and re.search(
+            r"\b(?:that|those|the|this|some|unspecified|target)\s+(?:table|tables|column|columns|schema)\b",
+            lower,
+        ):
+            return DimensionValue(status=MetadataStatus.UNKNOWN, value=None)
+
+        items: List[ConstraintItem] = []
+        if schemas:
+            items.append(ConstraintItem(key="sql_schemas", operator="equals", value=",".join(sorted(schemas))))
+        if tables:
+            items.append(ConstraintItem(key="sql_tables", operator="equals", value=",".join(sorted(tables))))
+        if columns:
+            items.append(ConstraintItem(key="sql_columns", operator="equals", value=",".join(sorted(columns))))
+
+        if items:
+            return DimensionValue(status=MetadataStatus.KNOWN, value=items)
+        return DimensionValue(status=MetadataStatus.NOT_APPLICABLE, value=None)
+
+    def _detect_input_modality(self, text: str) -> DimensionValue:
+        if not text:
+            return DimensionValue(status=MetadataStatus.NOT_APPLICABLE, value=None)
+        lower = text.lower()
+        has_bytes = bool(
+            re.search(
+                r"\b(?:byte[\s\-]+slices?|bytes|bytearray|binary\s+(?:payload|data|stream|file|files|buffer|buffers|input|blob)|"
+                r"raw\s+bytes|u8\s+slice|octets?)\b|(?<!hmac[\s\-])\bsha[\s\-]?\d+\s+digest\b",
+                lower,
+            )
+        )
+        has_text = bool(
+            re.search(
+                r"\b(?:text\s+streams?|plain\s+text|unicode\s+strings?|utf[\s\-]?8\s+strings?|string\s+(?:stream|streams|input|data|payload)|str\s+(?:input|buffer)|character\s+streams?)\b",
+                lower,
+            )
+        )
+        if has_bytes and has_text:
+            if re.search(
+                r"\b(?:bytes?|binary|bytearray)\b[^.!?\n]*\b(?:to|into)\b[^.!?\n]*\b(?:text|unicode|utf[\s\-]?8|str|strings?)\b",
+                lower,
+            ):
+                return DimensionValue(status=MetadataStatus.KNOWN, value="bytes_to_text")
+            if re.search(
+                r"\b(?:text|unicode|utf[\s\-]?8|strings?)\b[^.!?\n]*\b(?:to|into)\b[^.!?\n]*\b(?:bytes?|binary|bytearray)\b",
+                lower,
+            ):
+                return DimensionValue(status=MetadataStatus.KNOWN, value="text_to_bytes")
+            return DimensionValue(status=MetadataStatus.UNKNOWN, value=None)
+        if has_bytes:
+            return DimensionValue(status=MetadataStatus.KNOWN, value="binary_bytes")
+        if has_text:
+            return DimensionValue(status=MetadataStatus.KNOWN, value="text_string")
+        return DimensionValue(status=MetadataStatus.NOT_APPLICABLE, value=None)
+
+    _OPERATION_SUBJECT_PATTERNS: Tuple[Tuple[str, str], ...] = (
+        ("pgbouncer_pool_modes", r"\bpgbouncer\b[^.!?\n]*\bpooling?\s+modes?\b|\bsession,\s*transaction,\s*(?:and\s+)?statement\s+pooling\b"),
+        ("pgbouncer_pool_settings", r"\bpgbouncer\b[^.!?\n]*\b(?:pool\s+(?:settings?|config(?:uration)?)|default_pool_size|max_client_conn|reserve_pool|pool_size)\b"),
+        ("db_index_scans", r"\b(?:index\s+scan\s+modes?|bitmap\s+(?:heap\s+)?scan|index[\s\-]only\s+scan)\b"),
+        ("db_connection_pooling", r"\b(?:connection\s+pool(?:ing)?(?:\s+modes?)?|(?:postgres(?:ql)?|db|database)\s+pool\s+(?:settings?|config(?:uration)?|modes?)|connection\s+reuse)\b"),
+        ("hmac_key_rotation", r"\bhmac\b[^.!?\n]*\brotat(?:e|ion|ing)\b|\bdual[\s\-]key\b[^.!?\n]*\bhmac\b|\bhmac\s+(?:key|secret)\s+rotation\b"),
+        ("idempotency_key_handling", r"\bidempotenc(?:y|e)[\s\-]key\b"),
+        ("sql_join_semantics", r"\b(?:left|right|full|inner|cross|natural)\s+(?:outer\s+)?join\b|\bsql\s+joins?\b"),
+    )
+
+    def _detect_operation_subject(self, text: str) -> DimensionValue:
+        if not text:
+            return DimensionValue(status=MetadataStatus.NOT_APPLICABLE, value=None)
+        lower = text.lower()
+        hits: List[str] = []
+        for canon, pat in self._OPERATION_SUBJECT_PATTERNS:
+            if re.search(pat, lower):
+                hits.append(canon)
+        # Disallow generic connection_pooling shadowing pgbouncer_pool_* when pgbouncer rule already matched
+        if "pgbouncer_pool_modes" in hits and "db_connection_pooling" in hits:
+            hits = [h for h in hits if h != "db_connection_pooling"]
+        if "pgbouncer_pool_settings" in hits and "db_connection_pooling" in hits:
+            hits = [h for h in hits if h != "db_connection_pooling"]
+        if len(hits) == 1:
+            return DimensionValue(status=MetadataStatus.KNOWN, value=hits[0])
+        if len(hits) > 1:
+            return DimensionValue(status=MetadataStatus.UNKNOWN, value=None)
+        if re.search(
+            r"\b(?:this|that|those|the|some|specified)\s+(?:pooling\s+mode|scan\s+mode|operation|mechanism|concept|subject)\b",
+            lower,
+        ):
+            return DimensionValue(status=MetadataStatus.UNKNOWN, value=None)
         return DimensionValue(status=MetadataStatus.NOT_APPLICABLE, value=None)
 
 
@@ -1783,6 +2055,45 @@ class CompatibilityValidator:
             if const_decision.is_incompatible:
                 return const_decision
             _note_uncertain(const_decision)
+
+        # 10b. Stage 4.1.2 material domain entities (SQL schemas/tables/columns)
+        ent_decision = self._check_v4_constraints_dimension(
+            dim_name="domain_entities",
+            mismatch_code=CompatibilityReasonCode.DOMAIN_ENTITY_MISMATCH,
+            unknown_code=CompatibilityReasonCode.UNKNOWN_DOMAIN_ENTITY,
+            req_meta=req_meta,
+            cand_meta=cand_meta,
+        )
+        if ent_decision is not None:
+            if ent_decision.is_incompatible:
+                return ent_decision
+            _note_uncertain(ent_decision)
+
+        # 10c. Stage 4.1.2 input/output modality (bytes vs text)
+        mod_decision = self._check_v4_scalar_dimension(
+            dim_name="input_modality",
+            mismatch_code=CompatibilityReasonCode.INPUT_MODALITY_MISMATCH,
+            unknown_code=CompatibilityReasonCode.UNKNOWN_INPUT_MODALITY,
+            req_meta=req_meta,
+            cand_meta=cand_meta,
+        )
+        if mod_decision is not None:
+            if mod_decision.is_incompatible:
+                return mod_decision
+            _note_uncertain(mod_decision)
+
+        # 10d. Stage 4.1.2 operation/concept subject distinction
+        subj_decision = self._check_v4_scalar_dimension(
+            dim_name="operation_subject",
+            mismatch_code=CompatibilityReasonCode.OPERATION_SUBJECT_MISMATCH,
+            unknown_code=CompatibilityReasonCode.UNKNOWN_OPERATION_SUBJECT,
+            req_meta=req_meta,
+            cand_meta=cand_meta,
+        )
+        if subj_decision is not None:
+            if subj_decision.is_incompatible:
+                return subj_decision
+            _note_uncertain(subj_decision)
 
         # 11. Legacy v2 fail-closed check (runs AFTER all hard incompatibilities are verified)
         if cand_meta.schema_version != CURRENT_SCHEMA_VERSION or req_meta.schema_version != CURRENT_SCHEMA_VERSION:
@@ -2201,21 +2512,79 @@ class CompatibilityValidator:
 
         return None
 
+    def _check_v4_constraints_dimension(
+        self,
+        *,
+        dim_name: str,
+        mismatch_code: CompatibilityReasonCode,
+        unknown_code: CompatibilityReasonCode,
+        req_meta: SemanticCompatibilityMetadata,
+        cand_meta: SemanticCompatibilityMetadata,
+    ) -> Optional[CompatibilityDecision]:
+        r_dim = req_meta.dimensions.get(dim_name)
+        c_dim = cand_meta.dimensions.get(dim_name)
+        if r_dim is None or c_dim is None:
+            if req_meta.schema_version >= CURRENT_SCHEMA_VERSION and cand_meta.schema_version >= CURRENT_SCHEMA_VERSION:
+                code = CompatibilityReasonCode.INVALID_METADATA_FORMAT
+                return CompatibilityDecision(
+                    status=CompatibilityStatus.INCOMPATIBLE,
+                    reason_code=code,
+                    message=f"{code}: Missing required '{dim_name}' dimension.",
+                    dimension=dim_name,
+                )
+            return None
+        return self._check_constraints_dimension(
+            dim_name=dim_name,
+            mismatch_code=mismatch_code,
+            r_dim=r_dim,
+            c_dim=c_dim,
+            unknown_code=unknown_code,
+        )
+
+    def _check_v4_scalar_dimension(
+        self,
+        *,
+        dim_name: str,
+        mismatch_code: CompatibilityReasonCode,
+        unknown_code: CompatibilityReasonCode,
+        req_meta: SemanticCompatibilityMetadata,
+        cand_meta: SemanticCompatibilityMetadata,
+    ) -> Optional[CompatibilityDecision]:
+        r_dim = req_meta.dimensions.get(dim_name)
+        c_dim = cand_meta.dimensions.get(dim_name)
+        if r_dim is None or c_dim is None:
+            if req_meta.schema_version >= CURRENT_SCHEMA_VERSION and cand_meta.schema_version >= CURRENT_SCHEMA_VERSION:
+                code = CompatibilityReasonCode.INVALID_METADATA_FORMAT
+                return CompatibilityDecision(
+                    status=CompatibilityStatus.INCOMPATIBLE,
+                    reason_code=code,
+                    message=f"{code}: Missing required '{dim_name}' dimension.",
+                    dimension=dim_name,
+                )
+            return None
+        return self._check_scalar_dimension(
+            dim_name=dim_name,
+            mismatch_code=mismatch_code,
+            unknown_code=unknown_code,
+            r_dim=r_dim,
+            c_dim=c_dim,
+        )
+
     def _check_constraints_dimension(
         self,
         dim_name: str,
         mismatch_code: CompatibilityReasonCode,
         r_dim: Optional[DimensionValue],
         c_dim: Optional[DimensionValue],
+        unknown_code: CompatibilityReasonCode = CompatibilityReasonCode.UNKNOWN_MATERIAL_DIMENSION,
     ) -> Optional[CompatibilityDecision]:
         if not r_dim or not c_dim:
             return None
         if r_dim.status == MetadataStatus.UNKNOWN or c_dim.status == MetadataStatus.UNKNOWN:
-            code = CompatibilityReasonCode.UNKNOWN_MATERIAL_DIMENSION
             return CompatibilityDecision(
                 status=CompatibilityStatus.UNCERTAIN,
-                reason_code=code,
-                message=f"{code}: Dimension '{dim_name}' has UNKNOWN state.",
+                reason_code=unknown_code,
+                message=f"{unknown_code}: Dimension '{dim_name}' has UNKNOWN state.",
                 dimension=dim_name,
             )
 

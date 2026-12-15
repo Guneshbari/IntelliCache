@@ -27,6 +27,11 @@ from app.core.contracts import ChatMessage, GenerationRequest, GenerationResult
 from app.core.service import IntelliCacheCore
 from app.core.singleflight import SingleFlightCoordinator
 from app.semantic_cache.compatibility import SemanticCompatibilityMetadata
+from app.semantic_cache.contracts import (
+    CURRENT_SCHEMA_VERSION,
+    REQUIRED_DIMENSIONS,
+    TRUSTED_REQUEST_EXTRACTOR_ID,
+)
 from app.semantic_cache.policy import SemanticCachePolicy
 from app.semantic_cache.service import SemanticCacheService
 from datetime import datetime, timedelta, timezone
@@ -221,26 +226,15 @@ class TestCandidateLevelAmbiguityAccounting(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.compat_meta = {
-            "schema_version": 3,
-            "extractor_version": "compat-extractor-v3",
+            "schema_version": CURRENT_SCHEMA_VERSION,
+            "extractor_version": TRUSTED_REQUEST_EXTRACTOR_ID,
             "task_kind": {"status": "KNOWN", "value": "conceptual"},
             "dimensions": {
-                "language": {"status": "NOT_APPLICABLE", "value": None},
-                "language_version": {"status": "NOT_APPLICABLE", "value": None},
-                "framework": {"status": "NOT_APPLICABLE", "value": None},
-                "framework_version": {"status": "NOT_APPLICABLE", "value": None},
-                "runtime": {"status": "NOT_APPLICABLE", "value": None},
-                "runtime_version": {"status": "NOT_APPLICABLE", "value": None},
-                "dependencies": {"status": "NOT_APPLICABLE", "value": None},
-                "execution_model": {"status": "NOT_APPLICABLE", "value": None},
-                "output_format": {"status": "NOT_APPLICABLE", "value": None},
-                "output_constraints": {"status": "NOT_APPLICABLE", "value": None},
-                "constraints": {"status": "NOT_APPLICABLE", "value": None},
-                "freshness": {"status": "NOT_APPLICABLE", "value": None},
-                "context_dependency": {"status": "NOT_APPLICABLE", "value": None},
+                k: {"status": "NOT_APPLICABLE", "value": None}
+                for k in REQUIRED_DIMENSIONS
             },
             "compatibility_evidence": {
-                "source": "compat-extractor-v3",
+                "source": TRUSTED_REQUEST_EXTRACTOR_ID,
                 "evidence_tier": "request_derived",
             },
             "generation_contract": {"provider": "groq", "model": "qwen/qwen3.8-27b", "temperature": 0.7, "max_tokens": 1000},
@@ -688,26 +682,15 @@ class TestLiveFastEmbedPgvectorPipelineIntegration(unittest.IsolatedAsyncioTestC
         embed_res = await self.embedding_provider.embed(canonical_query, task=EmbeddingTask.DOCUMENT)
         fp = "live_test_fp_001"
         meta = {
-            "schema_version": 3,
-            "extractor_version": "compat-extractor-v3",
+            "schema_version": CURRENT_SCHEMA_VERSION,
+            "extractor_version": TRUSTED_REQUEST_EXTRACTOR_ID,
             "task_kind": {"status": "KNOWN", "value": "conceptual"},
             "dimensions": {
-                "language": {"status": "NOT_APPLICABLE", "value": None},
-                "language_version": {"status": "NOT_APPLICABLE", "value": None},
-                "framework": {"status": "NOT_APPLICABLE", "value": None},
-                "framework_version": {"status": "NOT_APPLICABLE", "value": None},
-                "runtime": {"status": "NOT_APPLICABLE", "value": None},
-                "runtime_version": {"status": "NOT_APPLICABLE", "value": None},
-                "dependencies": {"status": "NOT_APPLICABLE", "value": None},
-                "execution_model": {"status": "NOT_APPLICABLE", "value": None},
-                "output_format": {"status": "NOT_APPLICABLE", "value": None},
-                "output_constraints": {"status": "NOT_APPLICABLE", "value": None},
-                "constraints": {"status": "NOT_APPLICABLE", "value": None},
-                "freshness": {"status": "NOT_APPLICABLE", "value": None},
-                "context_dependency": {"status": "NOT_APPLICABLE", "value": None},
+                k: {"status": "NOT_APPLICABLE", "value": None}
+                for k in REQUIRED_DIMENSIONS
             },
             "compatibility_evidence": {
-                "source": "compat-extractor-v3",
+                "source": TRUSTED_REQUEST_EXTRACTOR_ID,
                 "evidence_tier": "request_derived",
             },
             "generation_contract": {"provider": "groq", "model": "qwen/qwen3.8-27b", "temperature": 0.7, "max_tokens": 1000},

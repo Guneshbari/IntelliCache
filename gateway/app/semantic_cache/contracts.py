@@ -83,6 +83,13 @@ class CompatibilityReasonCode(str, Enum):
     UNKNOWN_RUNTIME = "UNKNOWN_RUNTIME"
     UNKNOWN_EXECUTION_MODEL = "UNKNOWN_EXECUTION_MODEL"
     UNKNOWN_OUTPUT_FORMAT = "UNKNOWN_OUTPUT_FORMAT"
+    DOMAIN_ENTITY_MISMATCH = "DOMAIN_ENTITY_MISMATCH"
+    UNKNOWN_DOMAIN_ENTITY = "UNKNOWN_DOMAIN_ENTITY"
+    INPUT_MODALITY_MISMATCH = "INPUT_MODALITY_MISMATCH"
+    UNKNOWN_INPUT_MODALITY = "UNKNOWN_INPUT_MODALITY"
+    OPERATION_SUBJECT_MISMATCH = "OPERATION_SUBJECT_MISMATCH"
+    UNKNOWN_OPERATION_SUBJECT = "UNKNOWN_OPERATION_SUBJECT"
+    OPERATION_MISMATCH = "OPERATION_MISMATCH"
     MISSING_REQUIRED_METADATA = "MISSING_REQUIRED_METADATA"
     UNVERIFIED_COMPATIBILITY_EVIDENCE = "UNVERIFIED_COMPATIBILITY_EVIDENCE"
     UNVERIFIED_OUTPUT_ARTIFACT = "UNVERIFIED_OUTPUT_ARTIFACT"
@@ -312,9 +319,9 @@ class AdmissionStatus(str, Enum):
         return self.value
 
 
-CURRENT_SCHEMA_VERSION = 3
-LEGACY_SCHEMA_VERSIONS = frozenset({2})
-SUPPORTED_SCHEMA_VERSIONS = frozenset({2, 3})
+CURRENT_SCHEMA_VERSION = 4
+LEGACY_SCHEMA_VERSIONS = frozenset({2, 3})
+SUPPORTED_SCHEMA_VERSIONS = frozenset({2, 3, 4})
 
 EVIDENCE_TIER_REQUEST_DERIVED = "request_derived"
 EVIDENCE_TIER_RESPONSE_VERIFIED = "response_verified"
@@ -323,11 +330,12 @@ VALID_EVIDENCE_TIERS = frozenset({
     EVIDENCE_TIER_RESPONSE_VERIFIED,
 })
 
-TRUSTED_REQUEST_EXTRACTOR_ID = "compat-extractor-v3"
+TRUSTED_REQUEST_EXTRACTOR_ID = "compat-extractor-v4"
 TRUSTED_RESPONSE_VERIFIER_ID = "response-artifact-verifier-v1"
 TRUSTED_CURATED_EVIDENCE_ID = "compat-evidence-curator-v1"
 
 TRUSTED_REQUEST_EVIDENCE_PRODUCERS = frozenset({
+    "compat-extractor-v3",
     TRUSTED_REQUEST_EXTRACTOR_ID,
 })
 TRUSTED_RESPONSE_EVIDENCE_PRODUCERS = frozenset({
@@ -371,6 +379,22 @@ V2_REQUIRED_DIMENSIONS = frozenset({
     "constraints",
 })
 
+V3_REQUIRED_DIMENSIONS = frozenset({
+    "language",
+    "language_version",
+    "framework",
+    "framework_version",
+    "runtime",
+    "runtime_version",
+    "dependencies",
+    "execution_model",
+    "output_format",
+    "output_constraints",
+    "constraints",
+    "freshness",
+    "context_dependency",
+})
+
 REQUIRED_DIMENSIONS = frozenset({
     "language",
     "language_version",
@@ -385,6 +409,9 @@ REQUIRED_DIMENSIONS = frozenset({
     "constraints",
     "freshness",
     "context_dependency",
+    "domain_entities",
+    "input_modality",
+    "operation_subject",
 })
 
 
@@ -439,7 +466,7 @@ class DimensionValue:
                         parsed_list.append(item)
                     else:
                         raise ValueError(f"Expected dict or DependencyItem in dependencies list, got {type(item).__name__}")
-                elif dimension_name in ("constraints", "output_constraints"):
+                elif dimension_name in ("constraints", "output_constraints", "domain_entities"):
                     if isinstance(item, dict):
                         parsed_list.append(ConstraintItem.from_dict(item))
                     elif isinstance(item, ConstraintItem):
@@ -1009,7 +1036,12 @@ class SemanticCompatibilityMetadata:
         if not isinstance(self.dimensions, dict):
             raise ValueError(f"dimensions must be a dictionary, got {type(self.dimensions).__name__}")
 
-        required_dims = V2_REQUIRED_DIMENSIONS if self.schema_version == 2 else REQUIRED_DIMENSIONS
+        if self.schema_version == 2:
+            required_dims = V2_REQUIRED_DIMENSIONS
+        elif self.schema_version == 3:
+            required_dims = V3_REQUIRED_DIMENSIONS
+        else:
+            required_dims = REQUIRED_DIMENSIONS
         missing_dims = required_dims - set(self.dimensions.keys())
         if missing_dims:
             raise ValueError(f"Missing required dimensions: {sorted(list(missing_dims))}")
@@ -1018,7 +1050,7 @@ class SemanticCompatibilityMetadata:
             if not isinstance(dim_val, DimensionValue):
                 raise ValueError(f"Dimension '{dim_name}' must be DimensionValue, got {type(dim_val).__name__}")
             if dim_val.status == MetadataStatus.KNOWN:
-                if dim_name in ("constraints", "output_constraints"):
+                if dim_name in ("constraints", "output_constraints", "domain_entities"):
                     if not isinstance(dim_val.value, list):
                         raise ValueError(f"Dimension '{dim_name}' value must be a list of ConstraintItem, got {type(dim_val.value).__name__}")
                     for c_item in dim_val.value:
@@ -1101,7 +1133,12 @@ class SemanticCompatibilityMetadata:
         if not isinstance(raw_dims, dict):
             raise ValueError("Missing or invalid 'dimensions' in metadata.")
 
-        required_dims = V2_REQUIRED_DIMENSIONS if ver == 2 else REQUIRED_DIMENSIONS
+        if ver == 2:
+            required_dims = V2_REQUIRED_DIMENSIONS
+        elif ver == 3:
+            required_dims = V3_REQUIRED_DIMENSIONS
+        else:
+            required_dims = REQUIRED_DIMENSIONS
         dimensions: Dict[str, DimensionValue] = {}
         for dim_name in required_dims:
             if dim_name not in raw_dims:
@@ -1248,7 +1285,7 @@ def compute_variant_key(
             ]
             items.sort(key=lambda d: (d["name"], d.get("version") or ""))
             norm_dims[dim_name] = {"status": dim.status, "value": items}
-        elif dim_name in ("constraints", "output_constraints") and isinstance(dim.value, list):
+        elif dim_name in ("constraints", "output_constraints", "domain_entities") and isinstance(dim.value, list):
             items = [
                 (c if isinstance(c, ConstraintItem) else ConstraintItem.from_dict(c)).to_dict()
                 for c in dim.value

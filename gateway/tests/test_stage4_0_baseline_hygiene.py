@@ -207,7 +207,7 @@ class TestWP403LegacyProviderAndPolicyFailClosed(unittest.TestCase):
             exact_provider="groq",
             exact_model="llama-3.3-70b-versatile",
         )
-        self.assertEqual(action, "upgrade_v3")
+        self.assertEqual(action, "upgrade_v4")
         self.assertEqual(new_meta["generation_contract"]["provider"], "groq")
         self.assertEqual(new_meta["generation_contract"]["model"], "llama-3.3-70b-versatile")
         self.assertEqual(new_meta["embedding_contract"]["model"], "BAAI/bge-small-en-v1.5")
@@ -769,7 +769,7 @@ class TestWP402AndWP403PostgresIntegration(unittest.IsolatedAsyncioTestCase):
 
             leg_mgr = PostgresLegacyLifecycleManager(pool=pool, table_name="vector_records")
             mig_rep = await leg_mgr.migrate(namespace=ns, dry_run=False)
-            self.assertEqual(mig_rep.upgraded_to_v3, 1)
+            self.assertEqual(mig_rep.upgraded_to_v4, 1)
             self.assertEqual(mig_rep.excluded_legacy, 1)
 
             q_mgr = PostgresQualityLifecycleManager(pool=pool)

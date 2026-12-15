@@ -134,7 +134,12 @@ class TestStage310UnitRegressions(unittest.TestCase):
         )
         req_multi = GenerationRequest(
             model="llama-3.3-70b-versatile",
-            messages=[ChatMessage(role="user", content="Combine an INNER JOIN and a LEFT JOIN in PostgreSQL")],
+            messages=[
+                ChatMessage(
+                    role="user",
+                    content="Combine an INNER JOIN and a LEFT JOIN between orders and customers in PostgreSQL",
+                )
+            ],
             temperature=0.0,
             provider="groq",
         )

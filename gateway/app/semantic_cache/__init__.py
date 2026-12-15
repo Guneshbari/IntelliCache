@@ -38,6 +38,7 @@ from .contracts import (
     TaskKind,
     TruncationStatus,
     V2_REQUIRED_DIMENSIONS,
+    V3_REQUIRED_DIMENSIONS,
     VerificationStatus,
     compute_variant_key,
 )
@@ -130,6 +131,7 @@ __all__ = [
     "TaskKind",
     "TruncationStatus",
     "V2_REQUIRED_DIMENSIONS",
+    "V3_REQUIRED_DIMENSIONS",
     "VerificationStatus",
     "build_migrated_record_metadata",
     "classify_legacy_record_metadata",

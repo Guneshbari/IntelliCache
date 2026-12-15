@@ -44,7 +44,7 @@ def _validate_table_name(table_name: str) -> str:
 
 
 def classify_legacy_record_metadata(raw_meta: Optional[Dict[str, Any]]) -> str:
-    """Classifies vector metadata JSONB into 'legacy_excluded', 'v3', 'v2', or 'missing_schema'."""
+    """Classifies vector metadata JSONB into 'legacy_excluded', 'v4', 'v3', 'v2', or 'missing_schema'."""
     if not isinstance(raw_meta, dict) or not raw_meta:
         return "missing_schema"
     if raw_meta.get("legacy_excluded") is True:
@@ -52,6 +52,8 @@ def classify_legacy_record_metadata(raw_meta: Optional[Dict[str, Any]]) -> str:
     sv = raw_meta.get("schema_version")
     if isinstance(sv, int) and not isinstance(sv, bool):
         if sv >= CURRENT_SCHEMA_VERSION:
+            return "v4"
+        if sv == 3:
             return "v3"
         if sv == 2:
             return "v2"
@@ -62,6 +64,7 @@ def classify_legacy_record_metadata(raw_meta: Optional[Dict[str, Any]]) -> str:
 class LegacyInspectionReport:
     """Audit summary of vector_records schema versions in a target namespace or store."""
     total_records: int = 0
+    v4_records: int = 0
     v3_records: int = 0
     v2_records: int = 0
     missing_schema_records: int = 0
@@ -73,6 +76,7 @@ class LegacyInspectionReport:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "total_records": self.total_records,
+            "v4_records": self.v4_records,
             "v3_records": self.v3_records,
             "v2_records": self.v2_records,
             "missing_schema_records": self.missing_schema_records,
@@ -88,7 +92,7 @@ class LegacyMigrationReport:
     """Execution summary for legacy schema migration or rollback."""
     dry_run: bool = False
     inspected: int = 0
-    upgraded_to_v3: int = 0
+    upgraded_to_v4: int = 0
     excluded_legacy: int = 0
     restored: int = 0
     skipped: int = 0
@@ -99,7 +103,7 @@ class LegacyMigrationReport:
         return {
             "dry_run": self.dry_run,
             "inspected": self.inspected,
-            "upgraded_to_v3": self.upgraded_to_v3,
+            "upgraded_to_v4": self.upgraded_to_v4,
             "excluded_legacy": self.excluded_legacy,
             "restored": self.restored,
             "skipped": self.skipped,
@@ -258,7 +262,7 @@ def build_migrated_record_metadata(
     payload["quality_assurance"] = q_res.to_metadata_stamp()
     payload["legacy_migrated_from"] = base_meta.get("schema_version")
     payload.pop("legacy_excluded", None)
-    return "upgrade_v3", payload, "Legacy record re-verified and migrated to schema v3."
+    return "upgrade_v4", payload, "Legacy record re-verified and migrated to schema v4."
 
 
 class PostgresLegacyLifecycleManager:
@@ -313,12 +317,14 @@ class PostgresLegacyLifecycleManager:
             raw_meta = row["metadata"]
             meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta or {})
             kind = classify_legacy_record_metadata(meta)
-            if kind == "v3":
-                report.v3_records += 1
+            if kind == "v4":
+                report.v4_records += 1
             elif kind == "legacy_excluded":
                 report.excluded_records += 1
             else:
-                if kind == "v2":
+                if kind == "v3":
+                    report.v3_records += 1
+                elif kind == "v2":
                     report.v2_records += 1
                 else:
                     report.missing_schema_records += 1
@@ -374,7 +380,7 @@ class PostgresLegacyLifecycleManager:
                 raw_meta = row["metadata"]
                 meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta or {})
                 kind = classify_legacy_record_metadata(meta)
-                if kind in ("v3", "legacy_excluded"):
+                if kind in ("v4", "legacy_excluded"):
                     report.skipped += 1
                     continue
 
@@ -401,8 +407,8 @@ class PostgresLegacyLifecycleManager:
                         authority=self.authority,
                     )
 
-                if action == "upgrade_v3":
-                    report.upgraded_to_v3 += 1
+                if action in ("upgrade_v4", "upgrade_v3"):
+                    report.upgraded_to_v4 += 1
                 else:
                     report.excluded_legacy += 1
                 report.outcomes.append({

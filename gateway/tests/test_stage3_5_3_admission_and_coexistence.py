@@ -1478,23 +1478,23 @@ class TestStage353PostgresPgvectorLifecycle(unittest.IsolatedAsyncioTestCase):
         mgr = PostgresLegacyLifecycleManager(pool=self.pool, authority=self.authority)
         insp = await mgr.inspect(namespace=self.ns)
         self.assertEqual(insp.v2_records, 3)
-        self.assertEqual(insp.v3_records, 5)
+        self.assertEqual(insp.v4_records, 5)
         self.assertEqual(insp.verifiable_candidates, 3)
 
         dry = await mgr.migrate(namespace=self.ns, dry_run=True)
-        self.assertEqual(dry.upgraded_to_v3, 2)
+        self.assertEqual(dry.upgraded_to_v4, 2)
         self.assertEqual(dry.excluded_legacy, 1)
         # DB unchanged after dry_run
         self.assertEqual((await mgr.inspect(namespace=self.ns)).v2_records, 3)
 
         mig = await mgr.migrate(namespace=self.ns, dry_run=False)
-        self.assertEqual(mig.upgraded_to_v3, 2)
+        self.assertEqual(mig.upgraded_to_v4, 2)
         self.assertEqual(mig.excluded_legacy, 1)
 
         insp_after = await mgr.inspect(namespace=self.ns)
         self.assertEqual(insp_after.v2_records, 0)
         self.assertEqual(insp_after.excluded_records, 1)
-        self.assertEqual(insp_after.v3_records, 7)
+        self.assertEqual(insp_after.v4_records, 7)
 
         # Exact cache entry for excluded row (fp_v2_2) MUST still be intact!
         exact_broken = await self.cache.get("fp_v2_2", namespace=self.ns)
@@ -1698,7 +1698,7 @@ class TestStage353PostgresPgvectorLifecycle(unittest.IsolatedAsyncioTestCase):
 
         mgr = PostgresLegacyLifecycleManager(pool=self.pool, authority=authority_before)
         mig = await mgr.migrate(namespace=self.ns, dry_run=False)
-        self.assertEqual(mig.upgraded_to_v3, 1)
+        self.assertEqual(mig.upgraded_to_v4, 1)
         self.assertEqual(mig.excluded_legacy, 1)
 
         # Simulate full process restart / separate gateway worker using K1

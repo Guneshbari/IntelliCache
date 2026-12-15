@@ -72,6 +72,9 @@ class TestMetadataContractValidation(unittest.TestCase):
             "constraints": DimensionValue(status=MetadataStatus.NOT_APPLICABLE, value=None),
             "freshness": DimensionValue(status=MetadataStatus.NOT_APPLICABLE, value=None),
             "context_dependency": DimensionValue(status=MetadataStatus.NOT_APPLICABLE, value=None),
+            "domain_entities": DimensionValue(status=MetadataStatus.NOT_APPLICABLE, value=None),
+            "input_modality": DimensionValue(status=MetadataStatus.NOT_APPLICABLE, value=None),
+            "operation_subject": DimensionValue(status=MetadataStatus.NOT_APPLICABLE, value=None),
         }
 
     def test_valid_metadata_roundtrip(self):
